@@ -36,6 +36,12 @@ type coderMessageInfo struct {
 	lazyOffset     offset
 	presenceOffset offset
 	presenceSize   presenceSize
+
+	elemType        reflect.Type
+	fastFields      []fastField
+	denseFast       []fastField
+	canFastVM       bool
+	canFastBackward bool
 }
 
 type coderFieldInfo struct {
@@ -202,6 +208,7 @@ func (mi *MessageInfo) makeCoderMethods(t reflect.Type, si structInfo) {
 	if mi.methods.Equal == nil {
 		mi.methods.Equal = equal
 	}
+	mi.initFastTables()
 }
 
 // getUnknownBytes returns a *[]byte for the unknown fields.

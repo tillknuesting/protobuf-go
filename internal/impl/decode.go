@@ -126,6 +126,9 @@ func (mi *MessageInfo) unmarshalPointer(b []byte, p pointer, groupTag protowire.
 	if groupTag == 0 && mi.lazyOffset.IsValid() && lazyDecoding {
 		return mi.unmarshalPointerLazy(b, p, groupTag, opts)
 	}
+	if mi.canFastVM {
+		return mi.unmarshalPointerFast(b, p, groupTag, opts)
+	}
 	return mi.unmarshalPointerEager(b, p, groupTag, opts)
 }
 

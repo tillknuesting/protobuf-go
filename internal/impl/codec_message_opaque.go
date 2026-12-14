@@ -151,4 +151,7 @@ func (mi *MessageInfo) makeOpaqueCoderMethods(t reflect.Type, si opaqueStructInf
 	if mi.methods.Equal == nil {
 		mi.methods.Equal = equal
 	}
+	if mi.GoReflectType != nil && mi.GoReflectType.Kind() == reflect.Ptr {
+		mi.elemType = mi.GoReflectType.Elem()
+	}
 }
