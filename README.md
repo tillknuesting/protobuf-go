@@ -1,5 +1,22 @@
 # Go support for Protocol Buffers
 
+> [!NOTE]
+> **Performance Fork (`tillknuesting/protobuf-go`)**: This fork optimizes the
+> table-driven runtime (`internal/impl`) **without per-message code generation**
+> — adding zero-reflection typed map coders, a compact 32-byte `fastField`
+> opcode VM, pre-sized backward marshaling, contention-free `sizecache` atomics,
+> and SWAR ASCII UTF-8 validation.
+>
+> - **2.6×–4.6× faster Marshal** and **1.7×–2.3× faster Unmarshal** vs
+>   `v1.36.12` on [`golang-protobuf-json`](https://github.com/tillknuesting/golang-protobuf-json)
+>   with **0 extra Unmarshal map allocations** and **100% Proto3 UTF-8 compliance**.
+> - **Up to 2.45× faster than `vtprotobuf` codegen** under L1i/L2 cache pressure
+>   (`N ≥ 32–128` message types on Cortex-A72 48 KiB L1i), using **21.5 KiB**
+>   constant `.text` vs **5.1 MiB** for 512 generated types (**244× smaller**).
+>
+> See **[OPTIMIZATIONS.md](./OPTIMIZATIONS.md)** for full architecture notes,
+> benchmark tables, and [`benchmarks/icache`](./benchmarks/icache) to reproduce.
+
 [![Go Reference](https://pkg.go.dev/badge/google.golang.org/protobuf.svg)](https://pkg.go.dev/google.golang.org/protobuf)
 [![Build Status](https://travis-ci.org/protocolbuffers/protobuf-go.svg?branch=master)](https://travis-ci.org/protocolbuffers/protobuf-go)
 
