@@ -44,6 +44,7 @@ type coderMessageInfo struct {
 	denseFast       []fastField
 	canFastVM       bool
 	canFastBackward bool
+	hasMultiStrings bool
 }
 
 type coderFieldInfo struct {

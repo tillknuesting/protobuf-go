@@ -72,6 +72,43 @@ type stringSlab struct {
 	seen bool
 }
 
+func (s *stringSlab) allocUTF8String(sb []byte) (string, bool) {
+	n := len(sb)
+	if n == 0 {
+		return "", true
+	}
+	if n > 512 {
+		if !validUTF8Bytes(sb) {
+			return "", false
+		}
+		return string(sb), true
+	}
+	if len(s.buf)-s.off < n {
+		if s.buf == nil && s.hint > 1024 && !s.seen {
+			s.seen = true
+			if !validUTF8Bytes(sb) {
+				return "", false
+			}
+			return string(sb), true
+		}
+		capSz := s.hint
+		if capSz > 1024 {
+			capSz = 1024
+		}
+		if capSz < n {
+			capSz = n
+		}
+		s.buf = make([]byte, capSz)
+		s.off = 0
+	}
+	off := s.off
+	if !copyAndValidateUTF8Bytes(s.buf[off:], sb) {
+		return "", false
+	}
+	s.off = off + n
+	return unsafe.String(&s.buf[off], n), true
+}
+
 func (s *stringSlab) allocString(sb []byte) string {
 	n := len(sb)
 	if n > 0 && len(s.buf)-s.off >= n {
@@ -321,6 +358,7 @@ func (mi *MessageInfo) initFastTables() {
 	n := len(mi.orderedCoderFields)
 	mi.fastFields = make([]fastField, n)
 	allFast := !mi.extensionOffset.IsValid()
+	strFieldScore := 0
 	for i, cf := range mi.orderedCoderFields {
 		fd := fields.ByNumber(cf.num)
 		var op fastOp
@@ -332,6 +370,12 @@ func (mi *MessageInfo) initFastTables() {
 		}
 		if op == opFallback {
 			allFast = false
+		}
+		switch op {
+		case opStringNoZeroUTF8, opStringNoZero:
+			strFieldScore++
+		case opStringSliceUTF8, opStringSlice, opMapStringStringUTF8, opMapStringStringNoUTF8, opMessage, opMessageSlice:
+			strFieldScore += 2
 		}
 		var fl uint8
 		if cf.funcs.isInit != nil {
@@ -352,6 +396,7 @@ func (mi *MessageInfo) initFastTables() {
 	}
 	mi.canFastVM = true
 	mi.canFastBackward = allFast && mi.sizecacheOffset.IsValid()
+	mi.hasMultiStrings = strFieldScore >= 2
 	if !mi.needsInitCheck {
 		mi.methods.Flags |= flags.SupportNoInitCheck
 	}
@@ -549,6 +594,43 @@ var marshalBufPool = sync.Pool{
 	},
 }
 
+// marshalOnePassInto marshals backwards directly into a caller-provided empty
+// buffer (len(dst)==0, cap(dst)>0) in a single pass with zero allocations.
+func (mi *MessageInfo) marshalOnePassInto(dst []byte, p pointer, opts marshalOptions) ([]byte, error) {
+	full := dst[:cap(dst)]
+	pos, err := mi.marshalBackward(full, len(full), p, opts)
+	if err == nil {
+		n := len(full) - pos
+		if n == 0 {
+			return dst[:0], nil
+		}
+		if pos > 0 {
+			copy(full[:n], full[pos:])
+		}
+		return full[:n], nil
+	}
+	if err != errSizeMismatch && err != errFallbackTwoPass {
+		return dst[:0], err
+	}
+	totalSize := mi.sizePointerFast(p, opts)
+	if totalSize == 0 {
+		return dst[:0], nil
+	}
+	if err == errSizeMismatch {
+		out := make([]byte, totalSize)
+		pos, berr := mi.marshalBackward(out, totalSize, p, opts)
+		if berr == nil && pos == 0 {
+			return out, nil
+		}
+		if berr != nil && berr != errSizeMismatch && berr != errFallbackTwoPass {
+			return dst[:0], berr
+		}
+	}
+	out := make([]byte, 0, totalSize)
+	opts.flags |= 1 << 1 // protoiface.MarshalUseCachedSize
+	return mi.marshalAppendPointer(out, p, opts)
+}
+
 // marshalOnePass performs single-pass backward marshaling into a per-P pooled
 // scratch buffer (zero stack memclr, zero Size() pass, zero second map iteration,
 // and runtime.makeslicecopy allocates the exact output without zeroing).
@@ -557,14 +639,14 @@ func (mi *MessageInfo) marshalOnePass(p pointer, opts marshalOptions) ([]byte, e
 	buf := *bp
 	pos, err := mi.marshalBackward(buf, len(buf), p, opts)
 	if err == nil {
-		n := len(buf) - pos
-		if n == 0 {
+		src := buf[pos:]
+		if len(src) == 0 {
 			marshalBufPool.Put(bp)
 			return nil, nil
 		}
-		// make + copy compiles to runtime.makeslicecopy (allocates without zeroing).
-		out := make([]byte, n)
-		copy(out, buf[pos:])
+		// Syntactic len(src) triggers Go's runtime.makeslicecopy (allocates without zeroing).
+		out := make([]byte, len(src))
+		copy(out, src)
 		marshalBufPool.Put(bp)
 		return out, nil
 	}
@@ -586,9 +668,9 @@ func (mi *MessageInfo) marshalOnePass(p pointer, opts marshalOptions) ([]byte, e
 			*bp = grown
 			pos, berr := mi.marshalBackward(grown, len(grown), p, opts)
 			if berr == nil {
-				n := len(grown) - pos
-				out := make([]byte, n)
-				copy(out, grown[pos:])
+				src := grown[pos:]
+				out := make([]byte, len(src))
+				copy(out, src)
 				marshalBufPool.Put(bp)
 				return out, nil
 			}
@@ -647,16 +729,13 @@ func (mi *MessageInfo) marshalBackward(buf []byte, pos int, p pointer, opts mars
 			if lv == 0 {
 				continue
 			}
-			if !validUTF8String(v) {
-				return 0, errInvalidUTF8{}
-			}
-			if pos < lv+2 {
-				if pos < lv {
-					return 0, errSizeMismatch
-				}
+			if pos < lv {
+				return 0, errSizeMismatch
 			}
 			pos -= lv
-			copy(buf[pos:], v)
+			if !copyAndValidateUTF8String(buf[pos:], v) {
+				return 0, errInvalidUTF8{}
+			}
 			if lv < 0x80 {
 				if pos < 1 {
 					return 0, errSizeMismatch
@@ -686,21 +765,7 @@ func (mi *MessageInfo) marshalBackward(buf []byte, pos int, p pointer, opts mars
 			} else if pos = putVarintBackwardSlow(buf, pos, uint64(lv)); pos < 0 {
 				return 0, errSizeMismatch
 			}
-		case opInt64NoZero:
-			v := uint64(*(*int64)(fp))
-			if v == 0 {
-				continue
-			}
-			if v < 0x80 {
-				if pos < 1 {
-					return 0, errSizeMismatch
-				}
-				pos--
-				buf[pos] = byte(v)
-			} else if pos = putVarintBackwardSlow(buf, pos, v); pos < 0 {
-				return 0, errSizeMismatch
-			}
-		case opUint64NoZero:
+		case opInt64NoZero, opUint64NoZero:
 			v := *(*uint64)(fp)
 			if v == 0 {
 				continue
@@ -897,15 +962,18 @@ func (mi *MessageInfo) marshalBackward(buf []byte, pos int, p pointer, opts mars
 			wt := f.wiretag
 			for j := len(s) - 1; j >= 0; j-- {
 				v := s[j]
-				if checkUTF8 && !validUTF8String(v) {
-					return 0, errInvalidUTF8{}
-				}
 				lv := len(v)
 				if pos < lv {
 					return 0, errSizeMismatch
 				}
 				pos -= lv
-				copy(buf[pos:], v)
+				if checkUTF8 {
+					if !copyAndValidateUTF8String(buf[pos:], v) {
+						return 0, errInvalidUTF8{}
+					}
+				} else {
+					copy(buf[pos:], v)
+				}
 				if lv < 0x80 {
 					if pos < 1 {
 						return 0, errSizeMismatch
@@ -1008,16 +1076,19 @@ func (mi *MessageInfo) marshalBackward(buf []byte, pos int, p pointer, opts mars
 				}
 			} else {
 				for k, v := range m {
-					if checkUTF8 && (!validUTF8String(k) || !validUTF8String(v)) {
-						return 0, errInvalidUTF8{}
-					}
 					end := pos
 					lv := len(v)
 					if pos < lv {
 						return 0, errSizeMismatch
 					}
 					pos -= lv
-					copy(buf[pos:], v)
+					if checkUTF8 {
+						if !copyAndValidateUTF8String(buf[pos:], v) {
+							return 0, errInvalidUTF8{}
+						}
+					} else {
+						copy(buf[pos:], v)
+					}
 					if lv < 0x80 {
 						if pos < 2 {
 							return 0, errSizeMismatch
@@ -1037,7 +1108,13 @@ func (mi *MessageInfo) marshalBackward(buf []byte, pos int, p pointer, opts mars
 						return 0, errSizeMismatch
 					}
 					pos -= lk
-					copy(buf[pos:], k)
+					if checkUTF8 {
+						if !copyAndValidateUTF8String(buf[pos:], k) {
+							return 0, errInvalidUTF8{}
+						}
+					} else {
+						copy(buf[pos:], k)
+					}
 					if lk < 0x80 {
 						if pos < 2 {
 							return 0, errSizeMismatch
@@ -1186,77 +1263,126 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 	var exts *map[int32]ExtensionField
 
 	base := p.p
+	ff := mi.fastFields
+	ffLen := len(ff)
+	fi := 0
 	dense := mi.denseFast
 	denseLen := uint64(len(dense))
 	alias := opts.AliasStringsAndBytes()
+	aliasStrings := alias || slab == nil
 	start := len(b)
 
 	for len(b) > 0 {
-		// Parse tag (field number + wire type).
-		var tag uint64
-		if b[0] < 0x80 {
-			tag = uint64(b[0])
-			b = b[1:]
-		} else if len(b) >= 2 && b[1] < 0x80 {
-			tag = uint64(b[0]&0x7f) | uint64(b[1])<<7
-			b = b[2:]
-		} else {
-			var n int
-			tag, n = protowire.ConsumeVarint(b)
-			if n < 0 {
+		var f *fastField
+		var num protowire.Number
+		var wtyp protowire.Type
+		var num64 uint64
+
+		// Field-order prediction: protobuf encoders emit fields in ascending field-number
+		// order, so checking the expected 1-byte tag skips shifting, range checks,
+		// EndGroup checks, and dense-table indexing on ~95%+ of fields.
+		b0 := b[0]
+		if b0 < 0x80 && fi < ffLen {
+			cand := &ff[fi]
+			if cand.wiretag == uint32(b0) && cand.op != opFallback {
+				b = b[1:]
+				f = cand
+				wtyp = protowire.Type(b0 & 7)
+				fi++
+				goto dispatchFast
+			}
+			if fi+1 < ffLen {
+				cand2 := &ff[fi+1]
+				if cand2.wiretag == uint32(b0) && cand2.op != opFallback {
+					b = b[1:]
+					f = cand2
+					wtyp = protowire.Type(b0 & 7)
+					fi += 2
+					goto dispatchFast
+				}
+			}
+		}
+
+		{
+			// General tag parse (out-of-order, skipped >1 field, >15 field number, or wrong wire type).
+			var tag uint64
+			if b0 < 0x80 {
+				tag = uint64(b0)
+				b = b[1:]
+			} else if len(b) >= 2 && b[1] < 0x80 {
+				tag = uint64(b0&0x7f) | uint64(b[1])<<7
+				b = b[2:]
+			} else {
+				var n int
+				tag, n = protowire.ConsumeVarint(b)
+				if n < 0 {
+					return out, errDecode
+				}
+				b = b[n:]
+			}
+			num64 = tag >> 3
+			if num64 < uint64(protowire.MinValidNumber) || num64 > uint64(protowire.MaxValidNumber) {
 				return out, errDecode
 			}
-			b = b[n:]
-		}
-		num64 := tag >> 3
-		if num64 < uint64(protowire.MinValidNumber) || num64 > uint64(protowire.MaxValidNumber) {
-			return out, errDecode
-		}
-		num := protowire.Number(num64)
-		wtyp := protowire.Type(tag & 7)
+			num = protowire.Number(num64)
+			wtyp = protowire.Type(tag & 7)
 
-		if wtyp == protowire.EndGroupType {
-			if num != groupTag {
-				return out, errDecode
+			if wtyp == protowire.EndGroupType {
+				if num != groupTag {
+					return out, errDecode
+				}
+				groupTag = 0
+				break
 			}
-			groupTag = 0
-			break
+
+			if num64 < denseLen {
+				f = &dense[num64]
+				if f.op != opFallback {
+					goto dispatchFast
+				}
+			}
+			goto dispatchFallback
 		}
 
-		if num64 < denseLen {
-			f := &dense[num64]
-			if f.op != opFallback {
-				fp := unsafe.Add(base, uintptr(f.offset))
-				switch f.op {
-				case opStringNoZeroUTF8, opStringNoZero:
-					if wtyp != protowire.BytesType {
-						goto handleUnknown
-					}
-					var slen uint64
-					var sn int
-					if len(b) >= 1 && b[0] < 0x80 {
-						slen = uint64(b[0])
-						sn = 1
-					} else {
-						slen, sn = protowire.ConsumeVarint(b)
-						if sn < 0 {
-							return out, errDecode
-						}
-					}
-					if slen > uint64(len(b)-sn) {
+	dispatchFast:
+		{
+			fp := unsafe.Add(base, uintptr(f.offset))
+			switch f.op {
+			case opStringNoZeroUTF8, opStringNoZero:
+				if wtyp != protowire.BytesType {
+					goto handleUnknown
+				}
+				var slen uint64
+				var sn int
+				if len(b) >= 1 && b[0] < 0x80 {
+					slen = uint64(b[0])
+					sn = 1
+				} else {
+					slen, sn = protowire.ConsumeVarint(b)
+					if sn < 0 {
 						return out, errDecode
 					}
-					sb := b[sn : sn+int(slen)]
+				}
+				if slen > uint64(len(b)-sn) {
+					return out, errDecode
+				}
+				sb := b[sn : sn+int(slen)]
+				if aliasStrings {
 					if f.op == opStringNoZeroUTF8 && !validUTF8Bytes(sb) {
 						return out, errInvalidUTF8{}
 					}
-					if alias {
-						*(*string)(fp) = strs.UnsafeString(sb)
-					} else {
-						*(*string)(fp) = slab.allocString(sb)
+					*(*string)(fp) = strs.UnsafeString(sb)
+				} else if f.op == opStringNoZeroUTF8 {
+					s, ok := slab.allocUTF8String(sb)
+					if !ok {
+						return out, errInvalidUTF8{}
 					}
-					b = b[sn+int(slen):]
-					continue
+					*(*string)(fp) = s
+				} else {
+					*(*string)(fp) = slab.allocString(sb)
+				}
+				b = b[sn+int(slen):]
+				continue
 
 				case opInt64NoZero, opUint64NoZero, opInt32NoZero, opUint32NoZero, opBoolNoZero, opSint32NoZero, opSint64NoZero:
 					if wtyp != protowire.VarintType {
@@ -1515,11 +1641,17 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 							return out, errDecode
 						}
 						sb := b[sn : sn+int(slen)]
-						if checkUTF8 && !validUTF8Bytes(sb) {
-							return out, errInvalidUTF8{}
-						}
-						if alias {
+						if aliasStrings {
+							if checkUTF8 && !validUTF8Bytes(sb) {
+								return out, errInvalidUTF8{}
+							}
 							*sp = append(*sp, strs.UnsafeString(sb))
+						} else if checkUTF8 {
+							s, ok := slab.allocUTF8String(sb)
+							if !ok {
+								return out, errInvalidUTF8{}
+							}
+							*sp = append(*sp, s)
 						} else {
 							*sp = append(*sp, slab.allocString(sb))
 						}
@@ -1594,11 +1726,17 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 									return out, errDecode
 								}
 								sb := eb[sn : sn+int(slen)]
-								if checkUTF8 && !validUTF8Bytes(sb) {
-									return out, errInvalidUTF8{}
-								}
-								if alias {
+								if aliasStrings {
+									if checkUTF8 && !validUTF8Bytes(sb) {
+										return out, errInvalidUTF8{}
+									}
 									key = strs.UnsafeString(sb)
+								} else if checkUTF8 {
+									var ok bool
+									key, ok = slab.allocUTF8String(sb)
+									if !ok {
+										return out, errInvalidUTF8{}
+									}
 								} else {
 									key = slab.allocString(sb)
 								}
@@ -1622,11 +1760,17 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 									return out, errDecode
 								}
 								sb := eb[sn : sn+int(slen)]
-								if checkUTF8 && !validUTF8Bytes(sb) {
-									return out, errInvalidUTF8{}
-								}
-								if alias {
+								if aliasStrings {
+									if checkUTF8 && !validUTF8Bytes(sb) {
+										return out, errInvalidUTF8{}
+									}
 									val = strs.UnsafeString(sb)
+								} else if checkUTF8 {
+									var ok bool
+									val, ok = slab.allocUTF8String(sb)
+									if !ok {
+										return out, errInvalidUTF8{}
+									}
 								} else {
 									val = slab.allocString(sb)
 								}
@@ -1644,11 +1788,17 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 								if sn < 0 {
 									return out, errDecode
 								}
-								if checkUTF8 && !validUTF8Bytes(sb) {
-									return out, errInvalidUTF8{}
-								}
-								if alias {
+								if aliasStrings {
+									if checkUTF8 && !validUTF8Bytes(sb) {
+										return out, errInvalidUTF8{}
+									}
 									key = strs.UnsafeString(sb)
+								} else if checkUTF8 {
+									var ok bool
+									key, ok = slab.allocUTF8String(sb)
+									if !ok {
+										return out, errInvalidUTF8{}
+									}
 								} else {
 									key = slab.allocString(sb)
 								}
@@ -1658,11 +1808,17 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 								if sn < 0 {
 									return out, errDecode
 								}
-								if checkUTF8 && !validUTF8Bytes(sb) {
-									return out, errInvalidUTF8{}
-								}
-								if alias {
+								if aliasStrings {
+									if checkUTF8 && !validUTF8Bytes(sb) {
+										return out, errInvalidUTF8{}
+									}
 									val = strs.UnsafeString(sb)
+								} else if checkUTF8 {
+									var ok bool
+									val, ok = slab.allocUTF8String(sb)
+									if !ok {
+										return out, errInvalidUTF8{}
+									}
 								} else {
 									val = slab.allocString(sb)
 								}
@@ -1797,10 +1953,10 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 					*sp = append(*sp, int64(v))
 					b = b[vn:]
 					continue
-				}
 			}
 		}
 
+	dispatchFallback:
 		{
 			// Fallback path for opFallback fields, sparse field numbers, and extensions.
 			var cf *coderFieldInfo

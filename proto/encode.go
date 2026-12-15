@@ -184,7 +184,7 @@ func (o MarshalOptions) marshal(b []byte, m protoreflect.Message) (out protoifac
 			Buf:     b,
 			Flags:   o.flags(),
 		}
-		if cap(b) == 0 && methods.Flags&flags.SupportMarshalOnePass != 0 {
+		if len(b) == 0 && methods.Flags&flags.SupportMarshalOnePass != 0 {
 			out, err = methods.Marshal(in)
 		} else {
 			if methods.Size != nil {

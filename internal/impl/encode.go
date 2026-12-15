@@ -147,8 +147,12 @@ func (mi *MessageInfo) marshal(in piface.MarshalInput) (out piface.MarshalOutput
 	}
 	mi.init()
 	if mi.canFastBackward && !p.IsNil() {
-		if cap(in.Buf) == 0 && !opts.UseCachedSize() {
-			b, berr := mi.marshalOnePass(p, opts)
+		if len(in.Buf) == 0 && !opts.UseCachedSize() {
+			if cap(in.Buf) == 0 {
+				b, berr := mi.marshalOnePass(p, opts)
+				return piface.MarshalOutput{Buf: b}, berr
+			}
+			b, berr := mi.marshalOnePassInto(in.Buf, p, opts)
 			return piface.MarshalOutput{Buf: b}, berr
 		}
 		if opts.UseCachedSize() {

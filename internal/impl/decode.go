@@ -100,9 +100,18 @@ func (mi *MessageInfo) unmarshal(in protoiface.UnmarshalInput) (protoiface.Unmar
 		if opts.depth--; opts.depth < 0 {
 			return protoiface.UnmarshalOutput{}, errRecursionDepth
 		}
-		var slab stringSlab
-		slab.hint = len(in.Buf)
-		out, err = mi.unmarshalPointerFast(in.Buf, p, 0, opts, &slab)
+		if len(in.Buf) > 0 && len(in.Buf) <= 4096 && mi.hasMultiStrings && !opts.AliasStringsAndBytes() {
+			// Single makeslicecopy (zero memclr) of small/medium wire buffers lets
+			// every decoded string slice directly into this private immutable copy
+			// with zero per-string copies or allocations while never aliasing in.Buf.
+			bufCopy := make([]byte, len(in.Buf))
+			copy(bufCopy, in.Buf)
+			out, err = mi.unmarshalPointerFast(bufCopy, p, 0, opts, nil)
+		} else {
+			var slab stringSlab
+			slab.hint = len(in.Buf)
+			out, err = mi.unmarshalPointerFast(in.Buf, p, 0, opts, &slab)
+		}
 	} else {
 		out, err = mi.unmarshalPointer(in.Buf, p, 0, opts)
 	}
