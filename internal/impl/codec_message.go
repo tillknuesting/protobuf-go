@@ -38,6 +38,8 @@ type coderMessageInfo struct {
 	presenceSize   presenceSize
 
 	elemType        reflect.Type
+	elemSliceType   reflect.Type
+	elemSize        uintptr
 	fastFields      []fastField
 	denseFast       []fastField
 	canFastVM       bool

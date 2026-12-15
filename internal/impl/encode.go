@@ -146,21 +146,27 @@ func (mi *MessageInfo) marshal(in piface.MarshalInput) (out piface.MarshalOutput
 		flags: in.Flags,
 	}
 	mi.init()
-	if mi.canFastBackward && !p.IsNil() && opts.UseCachedSize() {
-		if sc := atomic.LoadInt32(p.Apply(mi.sizecacheOffset).Int32()); sc > 0 {
-			totalSize := int(sc - 1)
-			if totalSize == 0 {
-				return piface.MarshalOutput{Buf: in.Buf}, nil
-			}
-			oldLen := len(in.Buf)
-			if cap(in.Buf)-oldLen >= totalSize {
-				buf := in.Buf[:oldLen+totalSize]
-				pos, berr := mi.marshalBackward(buf[oldLen:], totalSize, p, opts)
-				if berr == nil && pos == 0 {
-					return piface.MarshalOutput{Buf: buf}, nil
+	if mi.canFastBackward && !p.IsNil() {
+		if cap(in.Buf) == 0 && !opts.UseCachedSize() {
+			b, berr := mi.marshalOnePass(p, opts)
+			return piface.MarshalOutput{Buf: b}, berr
+		}
+		if opts.UseCachedSize() {
+			if sc := atomic.LoadInt32(p.Apply(mi.sizecacheOffset).Int32()); sc > 0 {
+				totalSize := int(sc - 1)
+				if totalSize == 0 {
+					return piface.MarshalOutput{Buf: in.Buf}, nil
 				}
-				if berr != nil && berr != errSizeMismatch {
-					return piface.MarshalOutput{Buf: in.Buf}, berr
+				oldLen := len(in.Buf)
+				if cap(in.Buf)-oldLen >= totalSize {
+					buf := in.Buf[:oldLen+totalSize]
+					pos, berr := mi.marshalBackward(buf[oldLen:], totalSize, p, opts)
+					if berr == nil && pos == 0 {
+						return piface.MarshalOutput{Buf: buf}, nil
+					}
+					if berr != nil && berr != errSizeMismatch && berr != errFallbackTwoPass {
+						return piface.MarshalOutput{Buf: in.Buf}, berr
+					}
 				}
 			}
 		}

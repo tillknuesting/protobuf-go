@@ -88,11 +88,24 @@ func (mi *MessageInfo) unmarshal(in protoiface.UnmarshalInput) (protoiface.Unmar
 	} else {
 		p = in.Message.(*messageReflectWrapper).pointer()
 	}
-	out, err := mi.unmarshalPointer(in.Buf, p, 0, unmarshalOptions{
+	mi.init()
+	opts := unmarshalOptions{
 		flags:    in.Flags,
 		resolver: in.Resolver,
 		depth:    in.Depth,
-	})
+	}
+	var out unmarshalOutput
+	var err error
+	if mi.canFastVM {
+		if opts.depth--; opts.depth < 0 {
+			return protoiface.UnmarshalOutput{}, errRecursionDepth
+		}
+		var slab stringSlab
+		slab.hint = len(in.Buf)
+		out, err = mi.unmarshalPointerFast(in.Buf, p, 0, opts, &slab)
+	} else {
+		out, err = mi.unmarshalPointer(in.Buf, p, 0, opts)
+	}
 	var flags protoiface.UnmarshalOutputFlags
 	if out.initialized {
 		flags |= protoiface.UnmarshalInitialized
@@ -127,7 +140,9 @@ func (mi *MessageInfo) unmarshalPointer(b []byte, p pointer, groupTag protowire.
 		return mi.unmarshalPointerLazy(b, p, groupTag, opts)
 	}
 	if mi.canFastVM {
-		return mi.unmarshalPointerFast(b, p, groupTag, opts)
+		var slab stringSlab
+		slab.hint = len(b)
+		return mi.unmarshalPointerFast(b, p, groupTag, opts, &slab)
 	}
 	return mi.unmarshalPointerEager(b, p, groupTag, opts)
 }
