@@ -92,6 +92,28 @@ All changes live inside `internal/impl`, `internal/flags`, and `proto` with seam
 
 ---
 
+### Part 1B: Cloud x86_64 Single-Message Suite (GCP `e2-micro`, Intel Xeon @ 2.20 GHz)
+
+**Hardware:** GCP `e2-micro` (`us-central1-a`), `Intel(R) Xeon(R) CPU @ 2.20GHz` (`x86_64`), **32 KiB L1i** | **32 KiB L1d** | **256 KiB L2** | **55 MiB L3**, Go `go1.27.4 linux/amd64`.
+
+| Scenario | Operation | Stock `v1.36.12` | `vtprotobuf` (Codegen, No UTF-8) | **This Fork (No Codegen)** | vs `vtprotobuf` | vs `v1.36.12` |
+|---|---|---:|---:|---:|---|---|
+| **SmallEvent** | Marshal | 2,418 ns (14 allocs) | 690.9 ns (2 allocs) | **561.8 ns** (276 MB/s) | **23.0% faster** | **4.30×** |
+| **MediumOrder** | Marshal | 5,765 ns (26 allocs) | 1,769 ns (2 allocs) | **1,458 ns** (330 MB/s) | **21.3% faster** | **3.95×** |
+| **LargeBatch** | Marshal | 1,095,008 ns (6002 allocs) | 285,362 ns (2 allocs) | **192,455 ns** (410 MB/s) | **48.3% faster** | **5.69×** |
+| **Telemetry** | Marshal | 49,432 ns (2 allocs) | 50,488 ns (2 allocs) | **40,441 ns** (891 MB/s) | **24.8% faster** | **1.22×** |
+| **LogEntry** | Marshal | 12,823 ns (82 allocs) | 4,108 ns (2 allocs) | **2,730 ns** (647 MB/s) | **50.5% faster** | **4.70×** |
+| **MarshalParallel** | MediumOrder | 5,900 ns (25 allocs) | 1,636 ns (1 alloc) | **1,273 ns** (378 MB/s) | **28.5% faster** | **4.63×** |
+| **SmallEvent** | Unmarshal | 3,186 ns (24 allocs) | 1,224 ns (12 allocs) | **1,289 ns** (**4 allocs**) | ~tied (5%), **3× fewer allocs** | **2.47×** |
+| **MediumOrder** | Unmarshal | 9,477 ns (75 allocs) | 4,666 ns (51 allocs) | **3,819 ns** (**10 allocs**) | **22.2% faster, 5.1× fewer allocs** | **2.48×** |
+| **LargeBatch** | Unmarshal | 1,534,501 ns (11873 allocs) | 648,080 ns (5873 allocs) | **580,187 ns** (**1087 allocs**) | **11.7% faster, 5.4× fewer allocs** | **2.64×** |
+| **Telemetry** | Unmarshal | 66,736 ns (5 allocs) | 71,126 ns (5 allocs) | **58,420 ns** (617 MB/s) | **21.7% faster** | **1.14×** |
+| **LogEntry** | Unmarshal | 19,350 ns (140 allocs) | 8,616 ns (60 allocs) | **5,230 ns** (**7 allocs**, 338 MB/s) | **64.7% faster, 8.6× fewer allocs** | **3.70×** |
+
+On x86_64, `vtprotobuf` generates **5,753 KiB (5.6 MiB)** of hot `.text` for 512 message types vs **38.8 KiB** for this fork's table-driven VM (**148× smaller**). On the same `e2-micro` (`32 KiB L1i` / `256 KiB L2`), running `benchmarks/icache` (`-cpu=1`) scaled Marshal from **1.28× faster** at `N = 1` up to **1.93× faster** at `N = 512`, and Unmarshal from **1.32× faster** at `N = 1` up to **1.98×–2.19× faster** at `N = 128..512` *(note: `e2-micro` entered sustained CPU burst throttling during the third suite, so absolute `ns/op` were uniformly scaled while relative Fork-vs-`vtprotobuf` ratios at each `N` confirm the L1i/L2 advantage on x86_64 as well)*.
+
+---
+
 ### Part 3: Go Stdlib & Zero-GC Findings
 
 1. **Go GC Overhead (`GOGC=off GOMEMLIMIT=256MiB`):**
