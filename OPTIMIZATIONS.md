@@ -47,21 +47,23 @@ All changes live inside `internal/impl`, `internal/flags`, and `proto` with seam
 
 ### 3. Single-Pass Pooled Backward Marshaling & Fast Proto3 Entry (`codec_fast.go`, `encode.go`, `proto/encode.go`)
 - Uses a per-P `sync.Pool` scratch buffer (4 KiB initial, growing up to 256 KiB) to marshal **backwards in a single pass**—completely eliminating the `Size()` pass, second map iteration (`chacha8rand`), nested `sizecache` reloads, and `append()`/`growslice` checks.
-- Copies the exact slice out via `make([]byte, n); copy(out, ...)` which Go compiles to `runtime.makeslicecopy` (allocates **without zeroing**).
+- Copies the exact slice out via `src := buf[pos:]; out := make([]byte, len(src)); copy(out, src)` which Go 1.27 compiles to `runtime.mallocgc(len, nil, false)` + `memmove` (allocates **without zeroing**).
+- Also supports single-pass zero-allocation `MarshalAppend(buf[:0], m)` (`marshalOnePassInto`) directly into a caller-supplied buffer.
 - Internal flags (`SupportMarshalOnePass`, `SupportNoInitCheck`) let `proto.Marshal` skip `methods.Size` and skip `checkInitialized` on messages with no transitive required fields.
 - Guards `sizecache` stores with `atomic.LoadInt32(scPtr) != want` to prevent cross-core cache-line bouncing.
 
-### 4. Noscan String Slab Coalescing + Consecutive Peek-Ahead + Batched Struct Allocation (`codec_fast.go`, `decode.go`, `proto/decode.go`)
-- **Noscan `stringSlab`:** Coalesces decoded strings across the entire recursive message tree into contiguous noscan byte chunks (≤ 1 KiB per chunk to bound worst-case retention while never aliasing wire input). Cuts string allocations from 38–4,500 down to 1–55 noscan chunks.
-- **Consecutive repeated-field peek-ahead (`countConsecutiveLenDelim`):** Counts consecutive matching 1-byte tags for `repeated Message`, `repeated string`, and `map<string, string>` to pre-grow slices once (zero `growslice` chains), pre-size maps > 8 entries (zero rehashing), and stay in a tight inner loop.
-- **Batched message-struct allocation:** Allocates repeated submessage structs in contiguous GC-typed batches of up to 32 via `reflect.MakeSlice(elemSliceType, batch, batch)` (cutting 500 `SmallEvent` struct allocs to 16 and 5 `LineItem` allocs to 1).
+### 4. Upfront Private Wire Clone + Noscan String Slab + Field-Order Prediction + Batched Struct Allocation (`codec_fast.go`, `decode.go`, `proto/decode.go`)
+- **Upfront wire clone for small/medium multi-string messages (`len(b) <= 4096`):** Makes one unzeroed `mallocgc(needzero=false)` + `memmove` copy of `in.Buf`, letting every decoded string slice directly into this private immutable copy (`unsafe.String`) with zero per-string copies or allocations while never aliasing `in.Buf` (and keeping `[]byte` fields copied so mutation cannot affect strings).
+- **Noscan `stringSlab` (for > 4 KiB messages like `LargeBatch`):** Coalesces decoded strings into contiguous noscan chunks (≤ 1 KiB each) using fused SWAR copy+UTF8 (`allocUTF8String`).
+- **Field-order prediction:** Checks if the next wire byte `b[0]` matches `fastFields[fi].wiretag` (or `fi+1` for 1 skipped zero field), bypassing tag shifting, field-number range checks, `EndGroup` checks, and `denseFast` lookup on ~95%+ of fields.
+- **Consecutive repeated-field peek-ahead (`countConsecutiveLenDelim`):** Counts consecutive matching 1-byte tags for `repeated Message`, `repeated string`, and `map<string, string>` to pre-grow slices once, pre-size maps > 8 entries (using `makemap_small` for ≤ 8 entries), and batch-allocate repeated submessage structs in contiguous GC-typed batches of up to 32 via `reflect.MakeSlice`.
 - **Single-`Reset` ordering in `proto.Unmarshal`:** Calls `mr.Reset()` before `m.ProtoReflect()` so `StoreMessageInfo` executes once instead of twice.
 
 ### 5. Little-Endian Bulk `copy` for Packed Float/Double/Fixed Slices (`codec_fast.go`)
 - On little-endian architectures, packed `[]float64`, `[]float32`, `[]fixed64`, `[]sfixed64`, `[]fixed32`, and `[]sfixed32` marshal and unmarshal in a single `copy()` (`memmove`) instead of element-by-element loops.
 
-### 6. SWAR ASCII Fast-Path UTF-8 Validation (`utf8_fast.go`)
-- Validates 4–16 byte ASCII strings using two overlapping unaligned `uint32`/`uint64` loads masked against `0x8080...` (1 branch), and longer strings in 16-byte SWAR chunks, falling back to `unicode/utf8` immediately on any non-ASCII byte.
+### 6. Fused Single-Pass SWAR Copy + ASCII UTF-8 Validation (`utf8_fast.go`)
+- `copyAndValidateUTF8String` and `copyAndValidateUTF8Bytes` read each `uint32`/`uint64` word **once**, copy it directly into `dst`, and check `(acc & 0x8080...) == 0` in the same register pass—eliminating both separate `utf8.ValidString` scans and `runtime.memmove` calls on 1–16 byte ASCII strings, while falling back to `unicode/utf8` immediately on any non-ASCII byte.
 
 ---
 
@@ -76,17 +78,29 @@ All changes live inside `internal/impl`, `internal/flags`, and `proto` with seam
 
 | Scenario | Operation | Stock `v1.36.12` | Upstream `HEAD` | `vtprotobuf` (Codegen, No UTF-8) | **This Fork (No Codegen)** | vs `vtprotobuf` | vs `v1.36.12` |
 |---|---|---:|---:|---:|---:|---|---|
-| **SmallEvent** | Marshal | 4,680 ns (14 allocs) | 3,655 ns (2 allocs) | 1,297 ns (2 allocs) | **1,213 ns** (2 allocs) | **7% faster** | **3.86×** |
-| **MediumOrder** | Marshal | 10,915 ns (26 allocs) | 8,300 ns (2 allocs) | 2,966 ns (2 allocs) | **3,034 ns** (2 allocs) | ~tied (2%) | **3.60×** |
-| **LargeBatch** | Marshal | 2,492,565 ns (6002 allocs) | 1,545,475 ns (2 allocs) | 507,694 ns (2 allocs) | **395,138 ns** (2 allocs) | **28% faster** | **6.31×** |
-| **Telemetry** | Marshal | 101,271 ns (2 allocs) | 115,727 ns (2 allocs) | 100,352 ns (2 allocs) | **75,834 ns** (2 allocs) | **32% faster** | **1.34×** |
-| **LogEntry** | Marshal | 24,402 ns (82 allocs) | 15,493 ns (2 allocs) | 6,853 ns (2 allocs) | **5,853 ns** (2 allocs) | **17% faster** | **4.17×** |
-| **MarshalParallel** | MediumOrder | — | 3,169 ns (1 alloc) | 1,587 ns (1 alloc) | **1,359 ns** (1 alloc) | **17% faster** | **2.33× vs HEAD** |
-| **SmallEvent** | Unmarshal | 6,708 ns (24 allocs) | 6,226 ns (24 allocs) | 2,682 ns (12 allocs) | **2,774 ns** (**4 allocs**) | ~tied (3%), **3× fewer allocs** | **2.42×** |
-| **MediumOrder** | Unmarshal | 19,535 ns (75 allocs) | 19,302 ns (75 allocs) | 9,003 ns (51 allocs) | **8,764–9,111 ns** (**10 allocs**) | ~tied/faster, **5.1× fewer allocs** | **2.14–2.23×** |
-| **LargeBatch** | Unmarshal | 3,520,994 ns (11873 allocs) | 3,034,297 ns (11873 allocs) | 1,250,292 ns (5873 allocs) | **1,184,634 ns** (**1087 allocs**) | **6% faster, 5.4× fewer allocs** | **2.97×** |
-| **Telemetry** | Unmarshal | 126,306 ns (5 allocs) | 129,829 ns (5 allocs) | 138,841 ns (5 allocs) | **108,657 ns** (5 allocs) | **28% faster** | **1.16×** |
-| **LogEntry** | Unmarshal | 41,394 ns (140 allocs) | 36,770 ns (140 allocs) | 16,957 ns (60 allocs) | **12,691 ns** (**9 allocs**) | **34% faster, 6.7× fewer allocs** | **3.26×** |
+| **SmallEvent** | Marshal | 4,680 ns (14 allocs) | 3,655 ns (2 allocs) | 1,275 ns (2 allocs) | **1,016 ns** (2 allocs) | **25.5% faster** | **4.61×** |
+| **MediumOrder** | Marshal | 10,915 ns (26 allocs) | 8,300 ns (2 allocs) | 2,890 ns (2 allocs) | **2,659 ns** (2 allocs) | **8.7% faster** | **4.10×** |
+| **LargeBatch** | Marshal | 2,492,565 ns (6002 allocs) | 1,545,475 ns (2 allocs) | 513,052 ns (2 allocs) | **372,762 ns** (2 allocs) | **37.6% faster** | **6.69×** |
+| **Telemetry** | Marshal | 101,271 ns (2 allocs) | 115,727 ns (2 allocs) | 100,238 ns (2 allocs) | **65,444 ns** (2 allocs) | **53.2% faster** | **1.55×** |
+| **LogEntry** | Marshal | 24,402 ns (82 allocs) | 15,493 ns (2 allocs) | 7,064 ns (2 allocs) | **5,521 ns** (2 allocs) | **28.0% faster** | **4.42×** |
+| **MarshalParallel** | MediumOrder | — | 3,169 ns (1 alloc) | 1,630 ns (1 alloc) | **1,455 ns** (1 alloc) | **12.0% faster** | **2.18× vs HEAD** |
+| **SmallEvent** | Unmarshal | 6,708 ns (24 allocs) | 6,226 ns (24 allocs) | 2,609 ns (12 allocs) | **2,753 ns** (**4 allocs**) | ~tied (5%), **3× fewer allocs** | **2.44×** |
+| **MediumOrder** | Unmarshal | 19,535 ns (75 allocs) | 19,302 ns (75 allocs) | 8,899 ns (51 allocs) | **8,407 ns** (**10 allocs**) | **5.9% faster, 5.1× fewer allocs** | **2.32×** |
+| **LargeBatch** | Unmarshal | 3,520,994 ns (11873 allocs) | 3,034,297 ns (11873 allocs) | 1,252,808 ns (5873 allocs) | **1,154,984 ns** (**1087 allocs**) | **8.5% faster, 5.4× fewer allocs** | **3.05×** |
+| **Telemetry** | Unmarshal | 126,306 ns (5 allocs) | 129,829 ns (5 allocs) | 136,406 ns (5 allocs) | **107,537 ns** (5 allocs) | **26.8% faster** | **1.17×** |
+| **LogEntry** | Unmarshal | 41,394 ns (140 allocs) | 36,770 ns (140 allocs) | 17,422 ns (60 allocs) | **11,169 ns** (**7 allocs**) | **56.0% faster, 8.6× fewer allocs** | **3.71×** |
+
+---
+
+### Part 3: Go Stdlib & Zero-GC Findings
+
+1. **Go GC Overhead (`GOGC=off GOMEMLIMIT=256MiB`):**
+   Default `GOGC=100` spent 13–25% of total CPU scanning the tiny benchmark heap. Running with `GOGC=off GOMEMLIMIT=256MiB` pushed `MarshalParallel` from **1,455 ns → 685.5 ns (701.6 MB/s, 2.1× faster)**, `LogEntry` Marshal to **4,221 ns (418 MB/s)**, `Telemetry` Marshal to **61.1 µs (590 MB/s)**, and `LargeBatch` Unmarshal sub-millisecond (**995.6 µs**).
+2. **Go 1.27 Stdlib Map Randomization (`internal/runtime/maps/table.go:757`):**
+   Every `for k, v := range m` calls `chacha8rand` **twice** (`it.entryOffset = rand(); it.dirOffset = rand()`)—even on small maps (`dirLen == 0`, ≤ 8 entries) where `dirOffset` is unused. Benchmarking a direct linear SwissTable scan vs Go `range` on `map[string]string` measured **14.0 ns vs 172.8 ns (12.3× faster)** for 3 entries and **23.8 ns vs 203.2 ns (8.5× faster)** for 6 entries. (Kept out of this fork for Go-version portability; belongs in Go's stdlib.)
+3. **Zero-GC Reuse (`0 B/op`, `0 allocs/op`, 0% GC):**
+   - **Marshal (`MarshalOptions{}.MarshalAppend(buf[:0], m)`):** **578 ns (253 MB/s)** on `SmallEvent` (vs `vtprotobuf-reusebuf` 540 ns) and **1,963 ns (507 MB/s)** on `LogEntry` (**27% faster** than `vtprotobuf-reusebuf` 2,487 ns).
+   - **Unmarshal (pooled struct + Go `clear(map)` + `slice[:0]` + `UnmarshalAliasStringsAndBytes` on immutable wire frames):** **760 ns (192 MB/s, 0 allocs)** on `SmallEvent` (**8.8× faster than `v1.36.12`, 3.4× faster than `vtprotobuf`**) and **3,270 ns (305 MB/s, 0 allocs)** on `LogEntry` (**12.7× faster than `v1.36.12`, 5.3× faster than `vtprotobuf`**).
 
 ---
 
