@@ -68,7 +68,21 @@ func consumeOpaqueMessage(b []byte, p pointer, wtyp protowire.Type, f *coderFiel
 	if mp.IsNil() {
 		mp = p.AtomicSetPointerIfNil(pointerOfValue(reflect.New(f.mi.GoReflectType.Elem())))
 	}
-	o, err := f.mi.unmarshalPointer(v, mp, 0, opts)
+	f.mi.init()
+	var o unmarshalOutput
+	if f.mi.canFastVM && opts.depth > 0 {
+		childOpts := opts
+		childOpts.depth--
+		var slabPtr *stringSlab
+		var slab stringSlab
+		if !opts.AliasBuffer() && !opts.AliasStringsAndBytes() {
+			slab.hint = len(v)
+			slabPtr = &slab
+		}
+		o, err = f.mi.unmarshalPointerFast(v, mp, 0, childOpts, slabPtr)
+	} else {
+		o, err = f.mi.unmarshalPointer(v, mp, 0, opts)
+	}
 	if err != nil {
 		return out, err
 	}

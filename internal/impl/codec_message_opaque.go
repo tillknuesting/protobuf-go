@@ -152,11 +152,7 @@ func (mi *MessageInfo) makeOpaqueCoderMethods(t reflect.Type, si opaqueStructInf
 	if mi.methods.Equal == nil {
 		mi.methods.Equal = equal
 	}
-	if mi.GoReflectType != nil && mi.GoReflectType.Kind() == reflect.Ptr {
-		mi.elemType = mi.GoReflectType.Elem()
-		mi.elemSliceType = reflect.SliceOf(mi.elemType)
-		mi.elemSize = mi.elemType.Size()
-	}
+	mi.initFastTables()
 	if !mi.needsInitCheck {
 		mi.methods.Flags |= flags.SupportNoInitCheck
 	}

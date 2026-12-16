@@ -81,7 +81,19 @@ func (mi *MessageInfo) lazyUnmarshal(p pointer, num protoreflect.FieldNumber) {
 			}
 		}
 	} else {
-		err = mi.unmarshalField(lazy.Buffer()[start:end], fp, f, opts)
+		if f.mi != nil && f.ft.Kind() == reflect.Ptr && f.ft.Elem().Kind() == reflect.Slice {
+			f.mi.init()
+			if f.mi.canFastVM {
+				err = unmarshalLazyFastMessageSlice(lazy.Buffer()[start:end], fp, f, opts)
+				if err == errFallbackTwoPass {
+					err = mi.unmarshalField(lazy.Buffer()[start:end], fp, f, opts)
+				}
+			} else {
+				err = mi.unmarshalField(lazy.Buffer()[start:end], fp, f, opts)
+			}
+		} else {
+			err = mi.unmarshalField(lazy.Buffer()[start:end], fp, f, opts)
+		}
 	}
 	if err != nil {
 		panic(fmt.Sprintf("lazyUnmarshal: decode failure for %v.%v: %v", mi.Desc.FullName(), num, err))
@@ -204,10 +216,12 @@ func (mi *MessageInfo) unmarshalPointerLazy(b []byte, p pointer, groupTag protow
 			*lazy = &protolazy.XXX_lazyUnmarshalInfo{}
 			(*lazy).SetUnmarshalFlags(opts.flags)
 			if !opts.AliasBuffer() {
-				// Make a copy of the buffer for lazy unmarshaling.
+				// Make an unzeroed copy (makeslicecopy) of the buffer for lazy unmarshaling.
 				// Set the AliasBuffer flag so recursive unmarshal
 				// operations reuse the copy.
-				b = append([]byte{}, b...)
+				bCopy := make([]byte, len(b))
+				copy(bCopy, b)
+				b = bCopy
 				opts.flags |= piface.UnmarshalAliasBuffer
 			}
 			origBuf = b

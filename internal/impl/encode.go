@@ -78,8 +78,10 @@ func (mi *MessageInfo) sizePointerSlow(p pointer, opts marshalOptions) (size int
 
 	var lazy **protolazy.XXX_lazyUnmarshalInfo
 	var presence presence
+	var cachedElem, cachedWord uint32
 	if mi.presenceOffset.IsValid() {
 		presence = p.Apply(mi.presenceOffset).PresenceInfo()
+		cachedWord = presence.LoadPresenceCache()
 		if mi.lazyOffset.IsValid() {
 			lazy = p.Apply(mi.lazyOffset).LazyInfoPtr()
 		}
@@ -92,7 +94,7 @@ func (mi *MessageInfo) sizePointerSlow(p pointer, opts marshalOptions) (size int
 		fptr := p.Apply(f.offset)
 
 		if f.presenceIndex != noPresence {
-			if !presence.Present(f.presenceIndex) {
+			if !presence.PresentInCache(f.presenceIndex, &cachedElem, &cachedWord) {
 				continue
 			}
 
@@ -200,8 +202,10 @@ func (mi *MessageInfo) marshalAppendPointer(b []byte, p pointer, opts marshalOpt
 
 	var lazy **protolazy.XXX_lazyUnmarshalInfo
 	var presence presence
+	var cachedElem, cachedWord uint32
 	if mi.presenceOffset.IsValid() {
 		presence = p.Apply(mi.presenceOffset).PresenceInfo()
+		cachedWord = presence.LoadPresenceCache()
 		if mi.lazyOffset.IsValid() {
 			lazy = p.Apply(mi.lazyOffset).LazyInfoPtr()
 		}
@@ -214,7 +218,7 @@ func (mi *MessageInfo) marshalAppendPointer(b []byte, p pointer, opts marshalOpt
 		fptr := p.Apply(f.offset)
 
 		if f.presenceIndex != noPresence {
-			if !presence.Present(f.presenceIndex) {
+			if !presence.PresentInCache(f.presenceIndex, &cachedElem, &cachedWord) {
 				continue
 			}
 			if f.isLazy {

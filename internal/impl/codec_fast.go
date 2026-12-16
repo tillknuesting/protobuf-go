@@ -44,6 +44,7 @@ const (
 	opBytesNoZero
 	opMessage
 	opMessageSlice
+	opOpaqueMessageSlice
 	opStringSliceUTF8
 	opStringSlice
 	opMapStringStringUTF8
@@ -224,6 +225,9 @@ func classifyFastOp(fd protoreflect.FieldDescriptor, ft reflect.Type, childMI *M
 		}
 		return opFallback
 	case fd.Cardinality() == protoreflect.Repeated:
+		if ft.Kind() == reflect.Ptr && ft.Elem().Kind() == reflect.Slice && fd.Kind() == protoreflect.MessageKind && childMI != nil {
+			return opOpaqueMessageSlice
+		}
 		if ft.Kind() != reflect.Slice {
 			return opFallback
 		}
@@ -374,7 +378,7 @@ func (mi *MessageInfo) initFastTables() {
 		switch op {
 		case opStringNoZeroUTF8, opStringNoZero:
 			strFieldScore++
-		case opStringSliceUTF8, opStringSlice, opMapStringStringUTF8, opMapStringStringNoUTF8, opMessage, opMessageSlice:
+		case opStringSliceUTF8, opStringSlice, opMapStringStringUTF8, opMapStringStringNoUTF8, opMessage, opMessageSlice, opOpaqueMessageSlice:
 			strFieldScore += 2
 		}
 		var fl uint8
@@ -489,8 +493,17 @@ func (mi *MessageInfo) sizePointerFast(p pointer, opts marshalOptions) (size int
 				cs := f.mi.sizePointer(pointer{p: cp}, opts)
 				size += int(f.tagsize) + sizeVarintFast(uint64(cs)) + cs
 			}
-		case opMessageSlice:
-			s := *(*[]pointer)(fp)
+		case opMessageSlice, opOpaqueMessageSlice:
+			var s []pointer
+			if f.op == opOpaqueMessageSlice {
+				sp := *(*unsafe.Pointer)(fp)
+				if sp == nil {
+					continue
+				}
+				s = *(*[]pointer)(sp)
+			} else {
+				s = *(*[]pointer)(fp)
+			}
 			ts := int(f.tagsize)
 			cmi := f.mi
 			for _, v := range s {
@@ -912,8 +925,17 @@ func (mi *MessageInfo) marshalBackward(buf []byte, pos int, p pointer, opts mars
 			} else if pos = putVarintBackwardSlow(buf, pos, uint64(ml)); pos < 0 {
 				return 0, errSizeMismatch
 			}
-		case opMessageSlice:
-			s := *(*[]pointer)(fp)
+		case opMessageSlice, opOpaqueMessageSlice:
+			var s []pointer
+			if f.op == opOpaqueMessageSlice {
+				sp := *(*unsafe.Pointer)(fp)
+				if sp == nil {
+					continue
+				}
+				s = *(*[]pointer)(sp)
+			} else {
+				s = *(*[]pointer)(fp)
+			}
 			if len(s) == 0 {
 				continue
 			}
@@ -1535,13 +1557,22 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 					b = b[sn+int(slen):]
 					continue
 
-				case opMessageSlice:
+				case opMessageSlice, opOpaqueMessageSlice:
 					if wtyp != protowire.BytesType {
 						goto handleUnknown
 					}
 					cmi := f.mi
 					cmi.init()
-					sp := (*[]pointer)(fp)
+					var sp *[]pointer
+					if f.op == opOpaqueMessageSlice {
+						pp := (*unsafe.Pointer)(fp)
+						if *pp == nil {
+							*pp = pointerOfValue(reflect.New(f.cf.ft.Elem())).p
+						}
+						sp = (*[]pointer)(*pp)
+					} else {
+						sp = (*[]pointer)(fp)
+					}
 					count := 1
 					if f.wiretag < 0x80 {
 						count = countConsecutiveLenDelim(b, byte(f.wiretag))
@@ -2036,4 +2067,408 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 	}
 	out.n = start - len(b)
 	return out, nil
+}
+
+// validateFast is an inline, field-order-predicted wire validator for fast-VM
+// messages (used heavily by Opaque API lazy unmarshaling). Returns 0 to signal
+// fallback to the general state-machine validator on any rare/unknown field.
+func (mi *MessageInfo) validateFast(b []byte, opts unmarshalOptions) (out unmarshalOutput, status ValidationStatus) {
+	if mi.numRequiredFields > 0 {
+		return out, 0
+	}
+	if opts.depth--; opts.depth < 0 {
+		return out, ValidationInvalid
+	}
+	start := len(b)
+	ff := mi.fastFields
+	ffLen := len(ff)
+	fi := 0
+	dense := mi.denseFast
+	denseLen := uint64(len(dense))
+	initialized := true
+
+	for len(b) > 0 {
+		var f *fastField
+		var wtyp protowire.Type
+
+		b0 := b[0]
+		if b0 < 0x80 && fi < ffLen {
+			cand := &ff[fi]
+			if cand.wiretag == uint32(b0) && cand.op != opFallback {
+				b = b[1:]
+				f = cand
+				wtyp = protowire.Type(b0 & 7)
+				fi++
+				goto validateOp
+			}
+			if fi+1 < ffLen {
+				cand2 := &ff[fi+1]
+				if cand2.wiretag == uint32(b0) && cand2.op != opFallback {
+					b = b[1:]
+					f = cand2
+					wtyp = protowire.Type(b0 & 7)
+					fi += 2
+					goto validateOp
+				}
+			}
+		}
+
+		{
+			var tag uint64
+			if b0 < 0x80 {
+				tag = uint64(b0)
+				b = b[1:]
+			} else if len(b) >= 2 && b[1] < 0x80 {
+				tag = uint64(b0&0x7f) + uint64(b[1])<<7
+				b = b[2:]
+			} else {
+				var n int
+				tag, n = protowire.ConsumeVarint(b)
+				if n < 0 {
+					return out, ValidationInvalid
+				}
+				b = b[n:]
+			}
+			num64 := tag >> 3
+			if num64 < uint64(protowire.MinValidNumber) || num64 > uint64(protowire.MaxValidNumber) {
+				return out, ValidationInvalid
+			}
+			wtyp = protowire.Type(tag & 7)
+			if wtyp == protowire.EndGroupType {
+				return out, ValidationInvalid
+			}
+			if num64 < denseLen {
+				cand := &dense[num64]
+				if cand.op != opFallback {
+					f = cand
+					goto validateOp
+				}
+			}
+			return out, 0
+		}
+
+	validateOp:
+		switch f.op {
+		case opBoolNoZero, opInt32NoZero, opSint32NoZero, opUint32NoZero, opInt64NoZero, opSint64NoZero, opUint64NoZero:
+			if wtyp != protowire.VarintType {
+				return out, 0
+			}
+			if len(b) >= 1 && b[0] < 0x80 {
+				b = b[1:]
+			} else {
+				_, n := protowire.ConsumeVarint(b)
+				if n < 0 {
+					return out, ValidationInvalid
+				}
+				b = b[n:]
+			}
+		case opDoubleNoZero, opFixed64NoZero, opSfixed64NoZero:
+			if wtyp != protowire.Fixed64Type {
+				return out, 0
+			}
+			if len(b) < 8 {
+				return out, ValidationInvalid
+			}
+			b = b[8:]
+		case opFloatNoZero, opFixed32NoZero, opSfixed32NoZero:
+			if wtyp != protowire.Fixed32Type {
+				return out, 0
+			}
+			if len(b) < 4 {
+				return out, ValidationInvalid
+			}
+			b = b[4:]
+		case opStringNoZeroUTF8, opStringSliceUTF8:
+			if wtyp != protowire.BytesType {
+				return out, 0
+			}
+			var slen uint64
+			if len(b) >= 1 && b[0] < 0x80 {
+				slen = uint64(b[0])
+				b = b[1:]
+			} else {
+				var sn int
+				slen, sn = protowire.ConsumeVarint(b)
+				if sn < 0 {
+					return out, ValidationInvalid
+				}
+				b = b[sn:]
+			}
+			if slen > uint64(len(b)) {
+				return out, ValidationInvalid
+			}
+			if !validUTF8Bytes(b[:slen]) {
+				return out, ValidationInvalid
+			}
+			b = b[slen:]
+		case opStringNoZero, opStringSlice, opBytesNoZero:
+			if wtyp != protowire.BytesType {
+				return out, 0
+			}
+			var slen uint64
+			if len(b) >= 1 && b[0] < 0x80 {
+				slen = uint64(b[0])
+				b = b[1:]
+			} else {
+				var sn int
+				slen, sn = protowire.ConsumeVarint(b)
+				if sn < 0 {
+					return out, ValidationInvalid
+				}
+				b = b[sn:]
+			}
+			if slen > uint64(len(b)) {
+				return out, ValidationInvalid
+			}
+			b = b[slen:]
+		case opMapStringStringUTF8, opMapStringStringNoUTF8:
+			if wtyp != protowire.BytesType {
+				return out, 0
+			}
+			checkUTF8 := f.op == opMapStringStringUTF8
+			wt := f.wiretag
+			for {
+				var elen uint64
+				if len(b) >= 1 && b[0] < 0x80 {
+					elen = uint64(b[0])
+					b = b[1:]
+				} else {
+					var en int
+					elen, en = protowire.ConsumeVarint(b)
+					if en < 0 {
+						return out, ValidationInvalid
+					}
+					b = b[en:]
+				}
+				if elen > uint64(len(b)) {
+					return out, ValidationInvalid
+				}
+				eb := b[:elen]
+				b = b[elen:]
+				for len(eb) > 0 {
+					t := eb[0]
+					if t == 0x0a || t == 0x12 {
+						eb = eb[1:]
+						var sl uint64
+						if len(eb) >= 1 && eb[0] < 0x80 {
+							sl = uint64(eb[0])
+							eb = eb[1:]
+						} else {
+							var sn int
+							sl, sn = protowire.ConsumeVarint(eb)
+							if sn < 0 {
+								return out, ValidationInvalid
+							}
+							eb = eb[sn:]
+						}
+						if sl > uint64(len(eb)) {
+							return out, ValidationInvalid
+						}
+						if checkUTF8 && !validUTF8Bytes(eb[:sl]) {
+							return out, ValidationInvalid
+						}
+						eb = eb[sl:]
+					} else {
+						return out, 0
+					}
+				}
+				if wt < 0x80 && len(b) > 0 && b[0] == byte(wt) {
+					b = b[1:]
+					continue
+				}
+				break
+			}
+		case opMessage, opMessageSlice, opOpaqueMessageSlice:
+			if wtyp != protowire.BytesType {
+				return out, 0
+			}
+			cmi := f.mi
+			cmi.init()
+			if !cmi.canFastVM {
+				return out, 0
+			}
+			var slen uint64
+			if len(b) >= 1 && b[0] < 0x80 {
+				slen = uint64(b[0])
+				b = b[1:]
+			} else {
+				var sn int
+				slen, sn = protowire.ConsumeVarint(b)
+				if sn < 0 {
+					return out, ValidationInvalid
+				}
+				b = b[sn:]
+			}
+			if slen > uint64(len(b)) {
+				return out, ValidationInvalid
+			}
+			co, st := cmi.validateFast(b[:slen], opts)
+			if st == 0 {
+				return out, 0
+			}
+			if st != ValidationValid {
+				return out, st
+			}
+			if !co.initialized {
+				initialized = false
+			}
+			b = b[slen:]
+		case opDoublePackedSlice, opFixed64PackedSlice, opSfixed64PackedSlice:
+			if wtyp != protowire.BytesType {
+				return out, 0
+			}
+			var slen uint64
+			if len(b) >= 1 && b[0] < 0x80 {
+				slen = uint64(b[0])
+				b = b[1:]
+			} else {
+				var sn int
+				slen, sn = protowire.ConsumeVarint(b)
+				if sn < 0 {
+					return out, ValidationInvalid
+				}
+				b = b[sn:]
+			}
+			if slen > uint64(len(b)) || slen%8 != 0 {
+				return out, ValidationInvalid
+			}
+			b = b[slen:]
+		case opFloatPackedSlice, opFixed32PackedSlice, opSfixed32PackedSlice:
+			if wtyp != protowire.BytesType {
+				return out, 0
+			}
+			var slen uint64
+			if len(b) >= 1 && b[0] < 0x80 {
+				slen = uint64(b[0])
+				b = b[1:]
+			} else {
+				var sn int
+				slen, sn = protowire.ConsumeVarint(b)
+				if sn < 0 {
+					return out, ValidationInvalid
+				}
+				b = b[sn:]
+			}
+			if slen > uint64(len(b)) || slen%4 != 0 {
+				return out, ValidationInvalid
+			}
+			b = b[slen:]
+		case opInt64PackedSlice:
+			if wtyp != protowire.BytesType {
+				return out, 0
+			}
+			var slen uint64
+			if len(b) >= 1 && b[0] < 0x80 {
+				slen = uint64(b[0])
+				b = b[1:]
+			} else {
+				var sn int
+				slen, sn = protowire.ConsumeVarint(b)
+				if sn < 0 {
+					return out, ValidationInvalid
+				}
+				b = b[sn:]
+			}
+			if slen > uint64(len(b)) {
+				return out, ValidationInvalid
+			}
+			v := b[:slen]
+			for len(v) > 0 {
+				if v[0] < 0x80 {
+					v = v[1:]
+				} else {
+					_, vn := protowire.ConsumeVarint(v)
+					if vn < 0 {
+						return out, ValidationInvalid
+					}
+					v = v[vn:]
+				}
+			}
+			b = b[slen:]
+		default:
+			return out, 0
+		}
+	}
+	out.n = start
+	out.initialized = initialized
+	return out, ValidationValid
+}
+
+// unmarshalLazyFastMessageSlice decodes a contiguous wire slice of repeated
+// opaque submessage entries using batched struct allocation + fast-VM decoding.
+func unmarshalLazyFastMessageSlice(b []byte, fp pointer, f *coderFieldInfo, opts unmarshalOptions) error {
+	cmi := f.mi
+	cmi.init()
+	if !cmi.canFastVM || f.wiretag >= 0x80 {
+		return errFallbackTwoPass
+	}
+	tagByte := byte(f.wiretag)
+	if len(b) == 0 || b[0] != tagByte {
+		return errFallbackTwoPass
+	}
+	count := countConsecutiveLenDelim(b[1:], tagByte)
+	// Verify all bytes belong to these consecutive entries (no interleaved unknown/wrong-type tags).
+	sp := (*[]pointer)(pointerOfValue(reflect.New(f.ft.Elem())).p)
+	*sp = slices.Grow(*sp, count)
+	var slab stringSlab
+	slab.hint = len(b)
+	var slabPtr *stringSlab
+	if len(b) > 4096 {
+		slabPtr = &slab
+	}
+	childOpts := opts
+	if childOpts.depth <= 0 {
+		return errRecursionDepth
+	}
+	childOpts.depth--
+
+	rem := count
+	for rem > 0 {
+		var batchBase pointer
+		batchN := 1
+		if rem > 1 && cmi.elemSize > 0 {
+			batchN = rem
+			if batchN > 32 {
+				batchN = 32
+			}
+			batchBase = pointerOfValue(reflect.MakeSlice(cmi.elemSliceType, batchN, batchN))
+		}
+		for k := 0; k < batchN; k++ {
+			if len(b) == 0 || b[0] != tagByte {
+				return errFallbackTwoPass
+			}
+			b = b[1:]
+			var slen uint64
+			var sn int
+			if len(b) >= 1 && b[0] < 0x80 {
+				slen = uint64(b[0])
+				sn = 1
+			} else {
+				slen, sn = protowire.ConsumeVarint(b)
+				if sn < 0 {
+					return errDecode
+				}
+			}
+			if slen > uint64(len(b)-sn) {
+				return errDecode
+			}
+			var child pointer
+			if batchN > 1 {
+				child = pointer{p: unsafe.Add(batchBase.p, uintptr(k)*cmi.elemSize)}
+			} else {
+				child = pointerOfValue(reflect.New(cmi.elemType))
+			}
+			if _, err := cmi.unmarshalPointerFast(b[sn:sn+int(slen)], child, 0, childOpts, slabPtr); err != nil {
+				return err
+			}
+			*sp = append(*sp, child)
+			b = b[sn+int(slen):]
+			rem--
+		}
+	}
+	if len(b) != 0 {
+		return errFallbackTwoPass
+	}
+	fp.SetPointer(pointer{p: unsafe.Pointer(sp)})
+	return nil
 }

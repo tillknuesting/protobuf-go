@@ -9,7 +9,6 @@ import (
 	"math"
 	"math/bits"
 	"reflect"
-	"unicode/utf8"
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/internal/encoding/messageset"
@@ -240,6 +239,11 @@ func newValidationInfo(fd protoreflect.FieldDescriptor, ft reflect.Type) validat
 
 func (mi *MessageInfo) validate(b []byte, groupTag protowire.Number, opts unmarshalOptions) (out unmarshalOutput, result ValidationStatus) {
 	mi.init()
+	if groupTag == 0 && mi.canFastVM {
+		if fo, st := mi.validateFast(b, opts); st != 0 {
+			return fo, st
+		}
+	}
 	type validationState struct {
 		typ              validationType
 		keyType, valType validationType
@@ -249,8 +253,9 @@ func (mi *MessageInfo) validate(b []byte, groupTag protowire.Number, opts unmars
 		requiredMask     uint64
 	}
 
-	// Pre-allocate some slots to avoid repeated slice reallocation.
-	states := make([]validationState, 0, 16)
+	// Stack-backed buffer avoids heap allocation on every validate() call.
+	var statesBuf [16]validationState
+	states := statesBuf[:0]
 	states = append(states, validationState{
 		typ: validationTypeMessage,
 		mi:  mi,
@@ -485,7 +490,7 @@ State:
 						return out, ValidationInvalid
 					}
 				case validationTypeUTF8String:
-					if !utf8.Valid(v) {
+					if !validUTF8Bytes(v) {
 						return out, ValidationInvalid
 					}
 				}
