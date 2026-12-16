@@ -5,20 +5,24 @@ import (
 	"math/rand"
 	"testing"
 
+	"buf.build/go/hyperpb"
 	"google.golang.org/protobuf/benchmarks/icache/gen"
 	"google.golang.org/protobuf/proto"
 )
 
 var (
-	allMsgs      = gen.AllSampleMessages()
-	allFactories = gen.AllNewFactories()
-	allWires     [][]byte
-	sinkBytes    []byte
-	sinkMsg      gen.VTMessage
+	allMsgs       = gen.AllSampleMessages()
+	allFactories  = gen.AllNewFactories()
+	allHyperTypes []*hyperpb.MessageType
+	allWires      [][]byte
+	sinkBytes     []byte
+	sinkMsg       gen.VTMessage
+	sinkHyper     *hyperpb.Message
 )
 
 func init() {
 	allWires = make([][]byte, len(allMsgs))
+	allHyperTypes = make([]*hyperpb.MessageType, len(allMsgs))
 	for i, m := range allMsgs {
 		b, err := proto.Marshal(m)
 		if err != nil {
@@ -31,6 +35,17 @@ func init() {
 		}
 		if err := dst.UnmarshalVT(b); err != nil {
 			panic(err)
+		}
+		ht := hyperpb.CompileMessageDescriptor(m.ProtoReflect().Descriptor())
+		allHyperTypes[i] = ht
+		if i == 0 || i == len(allMsgs)-1 {
+			hm := hyperpb.NewMessage(ht)
+			if err := hm.Unmarshal(b); err != nil {
+				panic(err)
+			}
+			if !proto.Equal(hm, m) {
+				panic(fmt.Sprintf("hyperpb mismatch on Msg%03d", i))
+			}
 		}
 	}
 }
@@ -120,6 +135,34 @@ func BenchmarkICacheUnmarshal(b *testing.B) {
 				}
 				sinkMsg = dst
 			}
+		})
+		b.Run(fmt.Sprintf("N=%03d/hyperpb", n), func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				idx := order[i&mask]
+				m := hyperpb.NewMessage(allHyperTypes[idx])
+				if err := m.Unmarshal(allWires[idx]); err != nil {
+					b.Fatal(err)
+				}
+				sinkHyper = m
+			}
+		})
+		b.Run(fmt.Sprintf("N=%03d/hyperpb-arena", n), func(b *testing.B) {
+			b.ReportAllocs()
+			shared := new(hyperpb.Shared)
+			opt := hyperpb.WithAllowAlias(true)
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				idx := order[i&mask]
+				m := shared.NewMessage(allHyperTypes[idx])
+				if err := m.Unmarshal(allWires[idx], opt); err != nil {
+					b.Fatal(err)
+				}
+				sinkHyper = m
+				shared.Free()
+			}
+			sinkHyper = nil
 		})
 	}
 }

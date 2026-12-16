@@ -1,8 +1,13 @@
-# L1i Cache Thrashing Benchmark (Table-Driven VM vs Codegen)
+# L1i Cache Thrashing Benchmark (Table-Driven VMs vs Codegen)
 
 Measures Marshal and Unmarshal throughput as the number of distinct Protobuf
 message types (`N = 1..512`) grows past CPU L1 instruction cache and L2 cache
-capacities.
+capacities across:
+
+- **`protobuf`** (`tillknuesting/protobuf-go` zero-codegen table-driven VM, Marshal + Unmarshal)
+- **`vtprotobuf`** (per-message codegen, Marshal + Unmarshal)
+- **`hyperpb`** (`buf.build/go/hyperpb` v0.1.3 read-only dynamic TDP VM, safe default Unmarshal)
+- **`hyperpb-arena`** (`hyperpb` with reused `Shared` arena + `WithAllowAlias(true)` zero-copy Unmarshal)
 
 ## Run
 
@@ -25,11 +30,12 @@ go test -c -o /tmp/icache.test .
 go tool nm -size /tmp/icache.test | awk '
 /MarshalToSizedBufferVT$|MarshalVT$|SizeVT$/ { vt_m += $2 }
 /UnmarshalVT$/ { vt_u += $2 }
-/internal\/impl\.\(\*MessageInfo\)\.(marshalBackward|sizePointerFast|unmarshalPointerFast)$/ { vm += $2 }
-/internal\/impl\.(validUTF8String|validUTF8Bytes|putVarintBackwardSlow)$/ { vm += $2 }
+/internal\/impl\..*(Fast|marshalBackward|unmarshalPointerFast|sizePointerFast|copyAndValidateUTF8|fastMap|countConsecutive)/ { vm += $2 }
+/hyperpb\/internal\/tdp\/(vm|thunks)/ { hvm += $2 }
 END {
-  printf "vtprotobuf Marshal+Size: %.1f KiB\n", vt_m/1024
-  printf "vtprotobuf Unmarshal:    %.1f KiB\n", vt_u/1024
-  printf "Table-driven VM (total): %.1f KiB\n", vm/1024
+  printf "vtprotobuf Marshal+Size:  %.1f KiB\n", vt_m/1024
+  printf "vtprotobuf Unmarshal:     %.1f KiB\n", vt_u/1024
+  printf "protobuf-fast VM (total): %.1f KiB\n", vm/1024
+  printf "hyperpb TDP VM+thunks:    %.1f KiB\n", hvm/1024
 }'
 ```

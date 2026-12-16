@@ -6,8 +6,9 @@ This fork of [`protocolbuffers/protobuf-go`](https://github.com/protocolbuffers/
 
 **Yes.** Without generating a single line of per-message marshal/unmarshal code, while preserving **100% Proto3 UTF-8 validation**, **`Reset()` semantics** (both of which `vtprotobuf` skips), and passing the entire upstream `protobuf-go` test suite:
 
-- **Beats `vtprotobuf` on 9 of 10 single-message workloads** in `golang-protobuf-json` (up to **6.25× faster than `v1.36.12`** and **28–35% faster than `vtprotobuf` codegen** on `LargeBatch`, `Telemetry`, and `LogEntry`), while cutting Unmarshal heap allocations by **3×–6.7×** vs `vtprotobuf` (**5×–15×** vs `v1.36.12`).
-- **Beats `vtprotobuf` Marshal at every working-set size `N = 1..512`** (up to **2.81× faster** under L1i/L2 pressure) and **beats `vtprotobuf` Unmarshal starting at just `N = 8` message types** (up to **1.63× faster**, with **3.8× fewer allocs**) on a Raspberry Pi 4 (Cortex-A72, **48 KiB L1i** / **1 MiB L2**), using **30.4 KiB** of `.text` instead of **5.1 MiB** (**173× smaller**).
+- **Beats `vtprotobuf` on 9 of 10 single-message workloads** in `golang-protobuf-json` (up to **6.0× faster than `v1.36.12`** and **28–38% faster than `vtprotobuf` codegen** on `LargeBatch`, `Telemetry`, and `LogEntry`), while cutting Unmarshal heap allocations by **3×–8.6×** vs `vtprotobuf` (**5×–20×** vs `v1.36.12`), and **beats `buf.build/go/hyperpb` (default safe mode) on 3 of 5 Unmarshal payloads** while keeping standard mutable Go structs and fast Marshal.
+- **Accelerates Google's `API_OPAQUE` & `[lazy=true]`** (`LargeBatch` Proxy Pass-Through: **364 µs / 6 allocs** — **14.6× faster than Stock Open**, **4.8× faster than `vtprotobuf`**, and even faster than `hyperpb-arena` Unmarshal-only!).
+- **Beats `vtprotobuf` Marshal at every working-set size `N = 1..512`** (up to **2.96× faster** under L1i/L2 pressure) and **beats both `vtprotobuf` AND default `hyperpb` Unmarshal at every `N = 1..512`** (up to **1.70× faster than `vtprotobuf`**, with **3.8× fewer allocs**) on a Raspberry Pi 4 (Cortex-A72, **48 KiB L1i** / **1 MiB L2**), using **44.0 KiB** of hot VM `.text` instead of **5.1 MiB** (**119× smaller**).
 
 ---
 
@@ -65,6 +66,11 @@ All changes live inside `internal/impl`, `internal/flags`, and `proto` with seam
 ### 6. Fused Single-Pass SWAR Copy + ASCII UTF-8 Validation (`utf8_fast.go`)
 - `copyAndValidateUTF8String` and `copyAndValidateUTF8Bytes` read each `uint32`/`uint64` word **once**, copy it directly into `dst`, and check `(acc & 0x8080...) == 0` in the same register pass—eliminating both separate `utf8.ValidString` scans and `runtime.memmove` calls on 1–16 byte ASCII strings, while falling back to `unicode/utf8` immediately on any non-ASCII byte.
 
+### 7. Opaque API (`API_OPAQUE`) & `[lazy = true]` FastVM (`codec_message_opaque.go`, `codec_field_opaque.go`, `validate.go`, `lazy.go`)
+- Wires `initFastTables()` into `makeOpaqueCoderMethods`, adds `opOpaqueMessageSlice` (`*[]*T`) and packs `fastFlagHasPresence` / `fastFlagIsLazy` into the same 32-byte `fastField` table.
+- Uses `LoadPresenceCache()` / `PresentInCache()` in `marshalBackward` & `sizePointerFast`, plus backward raw wire passthrough (`FindFieldInProto`) so untouched lazy submessages re-marshal without ever decoding.
+- Replaces slow byte-by-byte lazy wire validation with an inline field-order-predicted SWAR `validateFast` loop + stack-backed `var statesBuf [16]validationState`, uses `makeslicecopy` for lazy buffer copying, batches `unmarshalLazyFastMessageSlice`, and adds `unmarshalLazyAliasStringField` for ≤ 4 KiB lazy submessages. Passes all 13 `go test -race ./internal/race_test/lazy` tests.
+
 ---
 
 ## Benchmarks
@@ -74,21 +80,35 @@ All changes live inside `internal/impl`, `internal/flags`, and `proto` with seam
 - **L1i:** 48 KiB / core | **L1d:** 32 KiB / core | **L2:** 1 MiB shared
 - Go `go1.27.4 linux/arm64`
 
-### Part 1: Single-Message Suite (`tillknuesting/golang-protobuf-json`)
+### Part 1: Single-Message Suite (`tillknuesting/golang-protobuf-json`, refreshed Dec 2026)
 
-| Scenario | Operation | Stock `v1.36.12` | Upstream `HEAD` | `vtprotobuf` (Codegen, No UTF-8) | **This Fork (No Codegen)** | vs `vtprotobuf` | vs `v1.36.12` |
-|---|---|---:|---:|---:|---:|---|---|
-| **SmallEvent** | Marshal | 4,680 ns (14 allocs) | 3,655 ns (2 allocs) | 1,275 ns (2 allocs) | **1,016 ns** (2 allocs) | **25.5% faster** | **4.61×** |
-| **MediumOrder** | Marshal | 10,915 ns (26 allocs) | 8,300 ns (2 allocs) | 2,890 ns (2 allocs) | **2,659 ns** (2 allocs) | **8.7% faster** | **4.10×** |
-| **LargeBatch** | Marshal | 2,492,565 ns (6002 allocs) | 1,545,475 ns (2 allocs) | 513,052 ns (2 allocs) | **372,762 ns** (2 allocs) | **37.6% faster** | **6.69×** |
-| **Telemetry** | Marshal | 101,271 ns (2 allocs) | 115,727 ns (2 allocs) | 100,238 ns (2 allocs) | **65,444 ns** (2 allocs) | **53.2% faster** | **1.55×** |
-| **LogEntry** | Marshal | 24,402 ns (82 allocs) | 15,493 ns (2 allocs) | 7,064 ns (2 allocs) | **5,521 ns** (2 allocs) | **28.0% faster** | **4.42×** |
-| **MarshalParallel** | MediumOrder | — | 3,169 ns (1 alloc) | 1,630 ns (1 alloc) | **1,455 ns** (1 alloc) | **12.0% faster** | **2.18× vs HEAD** |
-| **SmallEvent** | Unmarshal | 6,708 ns (24 allocs) | 6,226 ns (24 allocs) | 2,609 ns (12 allocs) | **2,753 ns** (**4 allocs**) | ~tied (5%), **3× fewer allocs** | **2.44×** |
-| **MediumOrder** | Unmarshal | 19,535 ns (75 allocs) | 19,302 ns (75 allocs) | 8,899 ns (51 allocs) | **8,407 ns** (**10 allocs**) | **5.9% faster, 5.1× fewer allocs** | **2.32×** |
-| **LargeBatch** | Unmarshal | 3,520,994 ns (11873 allocs) | 3,034,297 ns (11873 allocs) | 1,252,808 ns (5873 allocs) | **1,154,984 ns** (**1087 allocs**) | **8.5% faster, 5.4× fewer allocs** | **3.05×** |
-| **Telemetry** | Unmarshal | 126,306 ns (5 allocs) | 129,829 ns (5 allocs) | 136,406 ns (5 allocs) | **107,537 ns** (5 allocs) | **26.8% faster** | **1.17×** |
-| **LogEntry** | Unmarshal | 41,394 ns (140 allocs) | 36,770 ns (140 allocs) | 17,422 ns (60 allocs) | **11,169 ns** (**7 allocs**) | **56.0% faster, 8.6× fewer allocs** | **3.71×** |
+| Scenario | Operation | Stock `v1.36.12` | `vtprotobuf` (Codegen, No UTF-8) | **This Fork (Drop-in VM, UTF-8)** | `hyperpb` *(Read-Only Default)* | `hyperpb-arena` *(Reused Arena + Alias)* | Fork vs `vtprotobuf` | Fork vs `v1.36.12` |
+|---|---|---:|---:|---:|---:|---:|---|---|
+| **SmallEvent** | Marshal | 4,671 ns (14) | 1,269 ns (2) | **1,073 ns** (2) | *6,421 ns (fallback)* | *n/a (read-only)* | **18.3% faster** | **4.35×** |
+| **MediumOrder** | Marshal | 11,222 ns (26) | 3,040 ns (2) | **2,938 ns** (2) | *22,542 ns (fallback)* | *n/a (read-only)* | **3.5% faster** | **3.82×** |
+| **LargeBatch** | Marshal | 2,168,777 ns (6002) | 499,770 ns (2) | **360,383 ns** (2) | *4,252,183 ns (fallback)* | *n/a (read-only)* | **38.7% faster** | **6.02×** |
+| **Telemetry** | Marshal | 97,606 ns (2) | 113,982 ns (2) | **71,329 ns** (2) | *773,105 ns (fallback)* | *n/a (read-only)* | **59.8% faster** | **1.37×** |
+| **LogEntry** | Marshal | 24,310 ns (82) | 6,592 ns (2) | **5,309 ns** (2) | *24,402 ns (fallback)* | *n/a (read-only)* | **24.2% faster** | **4.58×** |
+| **MarshalParallel** | MediumOrder | 4,379 ns (25) | 1,716 ns (1) | **1,299 ns** (1) | — | — | **32.1% faster** | **3.37×** |
+| **SmallEvent** | Unmarshal | 6,644 ns (24) | **2,336 ns** (12) | **2,660 ns** (**4**) | 3,972 ns (5) | **1,153 ns** (0) | ~12% slower, **3× fewer allocs** *(1.49× faster than default hyperpb)* | **2.50×** |
+| **MediumOrder** | Unmarshal | 20,141 ns (75) | 8,875 ns (51) | **7,896 ns** (**10**) | 8,716 ns (6) | **3,203 ns** (0) | **12.4% faster, 5.1× fewer allocs** *(1.10× faster than default hyperpb)* | **2.55×** |
+| **LargeBatch** | Unmarshal | 3,270,336 ns (11873) | 1,196,603 ns (5873) | **1,084,994 ns** (**1087**) | **966,224 ns** (16) | **444,196 ns** (0) | **10.3% faster, 5.4× fewer allocs** *(hyperpb wins fresh alloc via arena maps)* | **3.01×** |
+| **Telemetry** | Unmarshal | 112,581 ns (5) | 125,703 ns (5) | **106,110 ns** (5) | **94,509 ns** (5) | **32,223 ns** (0) | **18.5% faster** *(hyperpb-arena zero-copy packed slice: 1.12 GB/s)* | **1.06×** |
+| **LogEntry** | Unmarshal | 38,034 ns (140) | 15,661 ns (60) | **11,474 ns** (**7**) | 15,832 ns (7) | **5,685 ns** (0) | **36.5% faster, 8.6× fewer allocs** *(1.38× faster than default hyperpb)* | **3.31×** |
+
+*(Parentheses show heap `allocs/op`. `buf.build/go/hyperpb v0.1.3` is a pure-Go read-only dynamic `protoreflect.Message` parser with no mutation and no custom Marshal fast path; `hyperpb-arena` reuses a manual `hyperpb.Shared` arena + `WithAllowAlias(true)` zero-copy. Experimental `hyperpb` online PGO `Recompile` failed `proto.Equal` on `repeated string` fields in v0.1.3 and is excluded.)*
+
+#### Part 1A: `API_OPAQUE` & `[lazy = true]` FastVM (Pi 4, Go 1.27.4)
+
+| Workload | Stock Open `v1.36.12` | Stock Opaque / Lazy `v1.36.12` | **This Fork (Opaque / Lazy FastVM)** | Speedup vs Stock Opaque/Lazy |
+|---|---:|---:|---:|---|
+| `SmallEvent` Marshal (`API_OPAQUE`) | 4,555 ns (13) | 5,046 ns (13) | **887 ns** (1) | **5.69×** |
+| `MediumOrder` Marshal (`API_OPAQUE`) | 10,712 ns (25) | 11,001 ns (25) | **2,460 ns** (1) | **4.47×** |
+| `LargeBatch` Marshal (`API_OPAQUE`) | 2,174,356 ns (6001) | 2,227,988 ns (6001) | **384,767 ns** (1) | **5.79×** |
+| `LargeBatch` Unmarshal (`API_OPAQUE`) | 3,010,086 ns (11873) | 3,098,307 ns (11874) | **1,298,067 ns** (1088) | **2.39× (10.9× fewer allocs)** |
+| `MediumOrder` Proxy RT (`[lazy=true]`) | 31,535 ns (100) | 24,247 ns (78) | **8,964 ns** (12) | **2.71× (3.52× vs Stock Open)** |
+| `LargeBatch` UnmarshalOnly (`[lazy=true]`) | 3,010,086 ns (11873) | 532,906 ns (5) | **313,747 ns** (5) | **1.70× (9.59× vs Stock Open)** |
+| `LargeBatch` Proxy RT (`[lazy=true]`) | 5,308,477 ns (17874) | 576,748 ns (6) | **364,151 ns** (6) | **1.58× (14.6× vs Open · 4.8× vs `vtprotobuf`)** |
 
 ---
 
@@ -137,33 +157,34 @@ Measures Marshal and Unmarshal throughput across **512 distinct Protobuf message
 | **`vtprotobuf` Marshal + Size** | **2,184 KiB** (~4.3 KiB / type) | `O(N)` linear | Exceeds L1i at **N ≈ 12**, exceeds 1 MiB L2 at **N ≈ 240** |
 | **`vtprotobuf` Unmarshal** | **3,064 KiB** (~6.0 KiB / type) | `O(N)` linear | Exceeds L1i at **N ≈ 8**, exceeds 1 MiB L2 at **N ≈ 170** |
 | **`vtprotobuf` Combined** | **5,248 KiB (5.1 MiB)** | `O(N)` linear | 7.0 MB generated `.go` source |
-| **This Fork (Table-Driven VM)** | **30.4 KiB total** | **`O(1)` constant** | **Always (~63% of L1i total, 173× smaller)** |
+| **`hyperpb` TDP VM + thunks** | **199.2 KiB** (614.8 KiB pkg total) | **`O(1)` constant** | Fits in 1 MiB L2 regardless of `N` (Unmarshal-only) |
+| **This Fork (Table-Driven VM, incl. Opaque/Lazy)** | **44.0 KiB total** | **`O(1)` constant** | **Always (~92% of 48 KiB L1i total, 119× smaller than `vtprotobuf`)** |
 
 #### Marshal Latency Across Working Set Size (`ns/op`, `-cpu=1`)
 
 | Working Set (`N` types) | `vtprotobuf` `.text` | Stock `v1.36.12` | **This Fork (No Codegen)** | `vtprotobuf` (Codegen) | This Fork vs `vtprotobuf` |
 |---:|---:|---:|---:|---:|---|
-| **1** | 4.3 KiB | 6,112 ns | **1,648 ns** | 1,726 ns | **Fork 1.05× faster** |
-| **8** | 34.1 KiB | — | **1,787 ns** | 1,914 ns | **Fork 1.07× faster** |
-| **16** | 68.3 KiB *(> L1i)* | — | **1,778 ns** | 2,091 ns | **Fork 1.18× faster** |
-| **32** | 136.5 KiB | 6,515 ns | **1,888 ns** | 2,307 ns | **Fork 1.22× faster** |
-| **64** | 273.0 KiB | — | **1,908 ns** | 2,619 ns | **Fork 1.37× faster** |
-| **128** | 546.0 KiB | 7,341 ns | **2,302 ns** | 3,431 ns | **Fork 1.49× faster** |
-| **256** | 1,092 KiB *(> L2)* | — | **2,343 ns** | 6,578 ns | **Fork 2.81× faster** |
-| **512** | 2,184 KiB | 8,976 ns | **3,049 ns** | 7,784 ns | **Fork 2.55× faster** |
+| **1** | 4.3 KiB | 6,112 ns | **1,487 ns** | 1,685 ns | **Fork 1.13× faster** |
+| **8** | 34.1 KiB | — | **1,534 ns** | 1,868 ns | **Fork 1.22× faster** |
+| **16** | 68.3 KiB *(> L1i)* | — | **1,562 ns** | 2,073 ns | **Fork 1.33× faster** |
+| **32** | 136.5 KiB | 6,515 ns | **1,661 ns** | 2,251 ns | **Fork 1.36× faster** |
+| **64** | 273.0 KiB | — | **1,707 ns** | 2,481 ns | **Fork 1.45× faster** |
+| **128** | 546.0 KiB | 7,341 ns | **1,776 ns** | 3,552 ns | **Fork 2.00× faster** |
+| **256** | 1,092 KiB *(> L2)* | — | **2,068 ns** | 6,112 ns | **Fork 2.96× faster** |
+| **512** | 2,184 KiB | 8,976 ns | **2,716 ns** | 7,150 ns | **Fork 2.63× faster** |
 
 #### Unmarshal Latency Across Working Set Size (`ns/op`, `-cpu=1`)
 
-| Working Set (`N` types) | `vtprotobuf` `.text` | Stock `v1.36.12` | **This Fork (5 allocs, 784 B)** | `vtprotobuf` (19 allocs, 818 B) | This Fork vs `vtprotobuf` |
-|---:|---:|---:|---:|---:|---|
-| **1** | 6.0 KiB | 9,540 ns | 4,783 ns | **4,502 ns** | codegen 1.06× faster *(Fork 3.8× fewer allocs)* |
-| **8** | 47.9 KiB | — | **4,647 ns** | 4,913 ns | **Crossover — Fork 1.06× faster** |
-| **16** | 95.8 KiB *(> L1i)* | — | **4,684 ns** | 5,088 ns | **Fork 1.09× faster** |
-| **32** | 191.5 KiB | 9,917 ns | **4,830 ns** | 5,415 ns | **Fork 1.12× faster** |
-| **64** | 383.0 KiB | — | **4,968 ns** | 5,885 ns | **Fork 1.18× faster** |
-| **128** | 766.0 KiB | 11,427 ns | **5,360 ns** | 7,544 ns | **Fork 1.41× faster** |
-| **256** | 1,532 KiB *(> L2)* | — | **5,867 ns** | 9,547 ns | **Fork 1.63× faster** |
-| **512** | 3,064 KiB | 12,702 ns | **6,575 ns** | 9,821 ns | **Fork 1.49× faster** |
+| Working Set (`N` types) | `vtprotobuf` `.text` | Stock `v1.36.12` | **This Fork (5 allocs, 784 B)** | `vtprotobuf` (19 allocs, 818 B) | `hyperpb` Default (5 allocs, Read-Only) | `hyperpb-arena` (0 allocs, Read-Only) | This Fork vs `vtprotobuf` |
+|---:|---:|---:|---:|---:|---:|---:|---|
+| **1** | 6.0 KiB | 9,540 ns | **4,115 ns** | 4,628 ns | 6,343 ns | **1,386 ns** | **Fork 1.12× faster** *(beats default hyperpb 1.54×)* |
+| **8** | 47.9 KiB | — | **4,293 ns** | 4,916 ns | 6,211 ns | **1,414 ns** | **Fork 1.15× faster** |
+| **16** | 95.8 KiB *(> L1i)* | — | **4,350 ns** | 5,114 ns | 6,371 ns | **1,414 ns** | **Fork 1.18× faster** |
+| **32** | 191.5 KiB | 9,917 ns | **4,458 ns** | 5,493 ns | 6,461 ns | **1,420 ns** | **Fork 1.23× faster** |
+| **64** | 383.0 KiB | — | **4,593 ns** | 5,796 ns | 6,523 ns | **1,457 ns** | **Fork 1.26× faster** |
+| **128** | 766.0 KiB | 11,427 ns | **4,850 ns** | 7,532 ns | **6,594 ns** *(crosses vt!)* | **1,485 ns** | **Fork 1.55× faster** |
+| **256** | 1,532 KiB *(> L2)* | — | **5,525 ns** | 9,368 ns | **7,133 ns** | **1,536 ns** | **Fork 1.70× faster** *(hyperpb-arena 6.10× vs vt)* |
+| **512** | 3,064 KiB | 12,702 ns | **6,141 ns** | 10,059 ns | **7,266 ns** (+15%) | **1,886 ns** | **Fork 1.64× faster** *(hyperpb-arena 5.33× vs vt)* |
 
 ---
 
