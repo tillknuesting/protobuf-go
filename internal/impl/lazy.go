@@ -351,7 +351,13 @@ Loop:
 				}
 			}
 			var o unmarshalOutput
-			o, err = f.funcs.unmarshal(b, p.Apply(f.offset), wtyp, f, opts)
+			var handled bool
+			if lazyDecode && !f.isLazy && len(origBuf) <= 4096 {
+				o, err, handled = mi.unmarshalLazyAliasStringField(b, p.Apply(f.offset).p, num, wtyp, opts)
+			}
+			if !handled {
+				o, err = f.funcs.unmarshal(b, p.Apply(f.offset), wtyp, f, opts)
+			}
 			n = o.n
 			if err != nil {
 				break

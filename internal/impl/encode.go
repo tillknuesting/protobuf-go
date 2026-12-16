@@ -61,7 +61,7 @@ func (mi *MessageInfo) sizePointer(p pointer, opts marshalOptions) (size int) {
 }
 
 func (mi *MessageInfo) sizePointerSlow(p pointer, opts marshalOptions) (size int) {
-	if mi.canFastVM {
+	if mi.canFastVM || mi.canFastBackward {
 		return mi.sizePointerFast(p, opts)
 	}
 	if flags.ProtoLegacy && mi.isMessageSet {

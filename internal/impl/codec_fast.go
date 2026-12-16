@@ -18,6 +18,7 @@ import (
 	"google.golang.org/protobuf/internal/errors"
 	"google.golang.org/protobuf/internal/flags"
 	"google.golang.org/protobuf/internal/genid"
+	"google.golang.org/protobuf/internal/protolazy"
 	"google.golang.org/protobuf/internal/strs"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
@@ -184,6 +185,8 @@ func countConsecutiveLenDelim(b []byte, tagByte byte) int {
 const (
 	fastFlagHasInitCheck uint8 = 1 << 0
 	fastFlagIsPointer    uint8 = 1 << 1
+	fastFlagHasPresence  uint8 = 1 << 2
+	fastFlagIsLazy       uint8 = 1 << 3
 )
 
 // fastField is a compact 32-byte field descriptor packed contiguously in memory
@@ -355,9 +358,10 @@ func (mi *MessageInfo) initFastTables() {
 		mi.elemSliceType = reflect.SliceOf(mi.elemType)
 		mi.elemSize = mi.elemType.Size()
 	}
-	if mi.isMessageSet || mi.presenceOffset.IsValid() || mi.lazyOffset.IsValid() {
+	if mi.isMessageSet {
 		return
 	}
+	hasPresOrLazy := mi.presenceOffset.IsValid() || mi.lazyOffset.IsValid()
 	fields := mi.Desc.Fields()
 	n := len(mi.orderedCoderFields)
 	mi.fastFields = make([]fastField, n)
@@ -388,6 +392,12 @@ func (mi *MessageInfo) initFastTables() {
 		if cf.isPointer {
 			fl |= fastFlagIsPointer
 		}
+		if cf.presenceIndex != noPresence {
+			fl |= fastFlagHasPresence
+		}
+		if cf.isLazy {
+			fl |= fastFlagIsLazy
+		}
 		mi.fastFields[i] = fastField{
 			offset:  uint32(cf.offset),
 			wiretag: uint32(cf.wiretag),
@@ -398,7 +408,7 @@ func (mi *MessageInfo) initFastTables() {
 			cf:      cf,
 		}
 	}
-	mi.canFastVM = true
+	mi.canFastVM = !hasPresOrLazy
 	mi.canFastBackward = allFast && mi.sizecacheOffset.IsValid()
 	mi.hasMultiStrings = strFieldScore >= 2
 	if !mi.needsInitCheck {
@@ -431,9 +441,31 @@ func (mi *MessageInfo) sizePointerFast(p pointer, opts marshalOptions) (size int
 	}
 	base := p.p
 	ff := mi.fastFields
+	var pres presence
+	var presElem, presWord uint32
+	var lazy **protolazy.XXX_lazyUnmarshalInfo
+	if mi.presenceOffset.IsValid() {
+		pres = p.Apply(mi.presenceOffset).PresenceInfo()
+		presWord = pres.LoadPresenceCache()
+		if mi.lazyOffset.IsValid() {
+			lazy = p.Apply(mi.lazyOffset).LazyInfoPtr()
+		}
+	}
 	for i := range ff {
 		f := &ff[i]
 		fp := unsafe.Add(base, uintptr(f.offset))
+		if f.flags&fastFlagHasPresence != 0 {
+			if !pres.PresentInCache(f.cf.presenceIndex, &presElem, &presWord) {
+				continue
+			}
+			if f.flags&fastFlagIsLazy != 0 && (pointer{p: fp}).AtomicGetPointer().IsNil() {
+				if lazyFields(opts) {
+					size += (*lazy).SizeField(uint32(f.cf.num))
+					continue
+				}
+				mi.lazyUnmarshal(p, f.cf.num)
+			}
+		}
 		switch f.op {
 		case opStringNoZeroUTF8, opStringNoZero:
 			v := *(*string)(fp)
@@ -488,15 +520,27 @@ func (mi *MessageInfo) sizePointerFast(p pointer, opts marshalOptions) (size int
 				size += int(f.tagsize) + sizeVarintFast(uint64(len(v))) + len(v)
 			}
 		case opMessage:
-			cp := *(*unsafe.Pointer)(fp)
+			var cp unsafe.Pointer
+			if f.flags&fastFlagIsLazy != 0 {
+				cp = pointer{p: fp}.AtomicGetPointer().p
+			} else {
+				cp = *(*unsafe.Pointer)(fp)
+			}
 			if cp != nil {
 				cs := f.mi.sizePointer(pointer{p: cp}, opts)
 				size += int(f.tagsize) + sizeVarintFast(uint64(cs)) + cs
+			} else if f.flags&fastFlagHasPresence != 0 {
+				size += int(f.tagsize) + 1
 			}
 		case opMessageSlice, opOpaqueMessageSlice:
 			var s []pointer
 			if f.op == opOpaqueMessageSlice {
-				sp := *(*unsafe.Pointer)(fp)
+				var sp unsafe.Pointer
+				if f.flags&fastFlagIsLazy != 0 {
+					sp = pointer{p: fp}.AtomicGetPointer().p
+				} else {
+					sp = *(*unsafe.Pointer)(fp)
+				}
 				if sp == nil {
 					continue
 				}
@@ -731,10 +775,52 @@ func (mi *MessageInfo) marshalBackward(buf []byte, pos int, p pointer, opts mars
 
 	base := p.p
 	ff := mi.fastFields
+	var pres presence
+	var presElem, presWord uint32
+	var lazy **protolazy.XXX_lazyUnmarshalInfo
+	if mi.presenceOffset.IsValid() {
+		pres = p.Apply(mi.presenceOffset).PresenceInfo()
+		presWord = pres.LoadPresenceCache()
+		if mi.lazyOffset.IsValid() {
+			lazy = p.Apply(mi.lazyOffset).LazyInfoPtr()
+		}
+	}
 	var err error
 	for i := len(ff) - 1; i >= 0; i-- {
 		f := &ff[i]
 		fp := unsafe.Add(base, uintptr(f.offset))
+		if f.flags&fastFlagHasPresence != 0 {
+			if !pres.PresentInCache(f.cf.presenceIndex, &presElem, &presWord) {
+				continue
+			}
+			if f.flags&fastFlagIsLazy != 0 && (pointer{p: fp}).AtomicGetPointer().IsNil() {
+				if lazyFields(opts) {
+					li := *lazy
+					start, end, found, _, multi := li.FindFieldInProto(uint32(f.cf.num))
+					if multi != nil {
+						for k := len(multi) - 1; k >= 0; k-- {
+							seg := li.Protobuf[multi[k].Start:multi[k].End]
+							if pos < len(seg) {
+								return 0, errSizeMismatch
+							}
+							pos -= len(seg)
+							copy(buf[pos:], seg)
+						}
+						continue
+					}
+					if found {
+						seg := li.Protobuf[start:end]
+						if pos < len(seg) {
+							return 0, errSizeMismatch
+						}
+						pos -= len(seg)
+						copy(buf[pos:], seg)
+					}
+					continue
+				}
+				mi.lazyUnmarshal(p, f.cf.num)
+			}
+		}
 		switch f.op {
 		case opStringNoZeroUTF8:
 			v := *(*string)(fp)
@@ -900,8 +986,21 @@ func (mi *MessageInfo) marshalBackward(buf []byte, pos int, p pointer, opts mars
 				return 0, errSizeMismatch
 			}
 		case opMessage:
-			cp := *(*unsafe.Pointer)(fp)
+			var cp unsafe.Pointer
+			if f.flags&fastFlagIsLazy != 0 {
+				cp = pointer{p: fp}.AtomicGetPointer().p
+			} else {
+				cp = *(*unsafe.Pointer)(fp)
+			}
 			if cp == nil {
+				if f.flags&fastFlagHasPresence != 0 {
+					if pos < 1 {
+						return 0, errSizeMismatch
+					}
+					pos--
+					buf[pos] = 0
+					break // emit tag at loop tail
+				}
 				continue
 			}
 			cmi := f.mi
@@ -928,7 +1027,12 @@ func (mi *MessageInfo) marshalBackward(buf []byte, pos int, p pointer, opts mars
 		case opMessageSlice, opOpaqueMessageSlice:
 			var s []pointer
 			if f.op == opOpaqueMessageSlice {
-				sp := *(*unsafe.Pointer)(fp)
+				var sp unsafe.Pointer
+				if f.flags&fastFlagIsLazy != 0 {
+					sp = pointer{p: fp}.AtomicGetPointer().p
+				} else {
+					sp = *(*unsafe.Pointer)(fp)
+				}
 				if sp == nil {
 					continue
 				}
@@ -2471,4 +2575,156 @@ func unmarshalLazyFastMessageSlice(b []byte, fp pointer, f *coderFieldInfo, opts
 	}
 	fp.SetPointer(pointer{p: unsafe.Pointer(sp)})
 	return nil
+}
+
+// unmarshalLazyAliasStringField decodes non-lazy string, repeated string, and
+// map<string,string> fields inside a small/medium lazy message (<= 4 KiB) by
+// slicing strings directly into the message's private immutable origBuf.
+// Returns handled=false for all other field types (never aliasing []byte).
+func (mi *MessageInfo) unmarshalLazyAliasStringField(b []byte, fp unsafe.Pointer, num protowire.Number, wtyp protowire.Type, opts unmarshalOptions) (o unmarshalOutput, err error, handled bool) {
+	if wtyp != protowire.BytesType || int(num) >= len(mi.denseFast) {
+		return o, nil, false
+	}
+	df := &mi.denseFast[num]
+	switch df.op {
+	case opStringNoZeroUTF8, opStringNoZero:
+		var slen uint64
+		var sn int
+		if len(b) >= 1 && b[0] < 0x80 {
+			slen = uint64(b[0])
+			sn = 1
+		} else {
+			slen, sn = protowire.ConsumeVarint(b)
+			if sn < 0 {
+				return o, errDecode, true
+			}
+		}
+		if slen > uint64(len(b)-sn) {
+			return o, errDecode, true
+		}
+		sb := b[sn : sn+int(slen)]
+		if df.op == opStringNoZeroUTF8 && !validUTF8Bytes(sb) {
+			return o, errInvalidUTF8{}, true
+		}
+		if len(sb) == 0 {
+			*(*string)(fp) = ""
+		} else {
+			*(*string)(fp) = unsafe.String(&sb[0], len(sb))
+		}
+		o.n = sn + int(slen)
+		o.initialized = true
+		return o, nil, true
+
+	case opStringSliceUTF8, opStringSlice:
+		var slen uint64
+		var sn int
+		if len(b) >= 1 && b[0] < 0x80 {
+			slen = uint64(b[0])
+			sn = 1
+		} else {
+			slen, sn = protowire.ConsumeVarint(b)
+			if sn < 0 {
+				return o, errDecode, true
+			}
+		}
+		if slen > uint64(len(b)-sn) {
+			return o, errDecode, true
+		}
+		sb := b[sn : sn+int(slen)]
+		if df.op == opStringSliceUTF8 && !validUTF8Bytes(sb) {
+			return o, errInvalidUTF8{}, true
+		}
+		var s string
+		if len(sb) > 0 {
+			s = unsafe.String(&sb[0], len(sb))
+		}
+		sp := (*[]string)(fp)
+		*sp = append(*sp, s)
+		o.n = sn + int(slen)
+		o.initialized = true
+		return o, nil, true
+
+	case opMapStringStringUTF8, opMapStringStringNoUTF8:
+		if opts.depth <= 0 {
+			return o, errRecursionDepth, true
+		}
+		var elen uint64
+		var en int
+		if len(b) >= 1 && b[0] < 0x80 {
+			elen = uint64(b[0])
+			en = 1
+		} else {
+			elen, en = protowire.ConsumeVarint(b)
+			if en < 0 {
+				return o, errDecode, true
+			}
+		}
+		if elen > uint64(len(b)-en) {
+			return o, errDecode, true
+		}
+		eb := b[en : en+int(elen)]
+		checkUTF8 := df.op == opMapStringStringUTF8
+		var key, val string
+		for len(eb) > 0 {
+			var tag uint64
+			if eb[0] < 0x80 {
+				tag = uint64(eb[0])
+				eb = eb[1:]
+			} else {
+				var tn int
+				tag, tn = protowire.ConsumeVarint(eb)
+				if tn < 0 {
+					return o, errDecode, true
+				}
+				eb = eb[tn:]
+			}
+			fnum := protowire.Number(tag >> 3)
+			fwtyp := protowire.Type(tag & 7)
+			if (fnum == 1 || fnum == 2) && fwtyp == protowire.BytesType {
+				var sl uint64
+				var sn int
+				if len(eb) >= 1 && eb[0] < 0x80 {
+					sl = uint64(eb[0])
+					sn = 1
+				} else {
+					sl, sn = protowire.ConsumeVarint(eb)
+					if sn < 0 {
+						return o, errDecode, true
+					}
+				}
+				if sl > uint64(len(eb)-sn) {
+					return o, errDecode, true
+				}
+				sb := eb[sn : sn+int(sl)]
+				if checkUTF8 && !validUTF8Bytes(sb) {
+					return o, errInvalidUTF8{}, true
+				}
+				var s string
+				if len(sb) > 0 {
+					s = unsafe.String(&sb[0], len(sb))
+				}
+				if fnum == 1 {
+					key = s
+				} else {
+					val = s
+				}
+				eb = eb[sn+int(sl):]
+			} else {
+				skip := protowire.ConsumeFieldValue(fnum, fwtyp, eb)
+				if skip < 0 {
+					return o, errDecode, true
+				}
+				eb = eb[skip:]
+			}
+		}
+		mp := (*map[string]string)(fp)
+		if *mp == nil {
+			*mp = make(map[string]string)
+		}
+		(*mp)[key] = val
+		o.n = en + int(elen)
+		o.initialized = true
+		return o, nil, true
+	}
+	return o, nil, false
 }
