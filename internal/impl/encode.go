@@ -173,7 +173,29 @@ func (mi *MessageInfo) marshal(in piface.MarshalInput) (out piface.MarshalOutput
 					if berr != nil && berr != errSizeMismatch && berr != errFallbackTwoPass {
 						return piface.MarshalOutput{Buf: in.Buf}, berr
 					}
+				} else if oldLen == 0 {
+					buf := make([]byte, totalSize)
+					pos, berr := mi.marshalBackward(buf, totalSize, p, opts)
+					if berr == nil && pos == 0 {
+						return piface.MarshalOutput{Buf: buf}, nil
+					}
+					if berr != nil && berr != errSizeMismatch && berr != errFallbackTwoPass {
+						return piface.MarshalOutput{Buf: in.Buf}, berr
+					}
+				} else {
+					buf := make([]byte, oldLen+totalSize)
+					copy(buf, in.Buf)
+					pos, berr := mi.marshalBackward(buf[oldLen:], totalSize, p, opts)
+					if berr == nil && pos == 0 {
+						return piface.MarshalOutput{Buf: buf}, nil
+					}
+					if berr != nil && berr != errSizeMismatch && berr != errFallbackTwoPass {
+						return piface.MarshalOutput{Buf: in.Buf}, berr
+					}
 				}
+			} else if len(in.Buf) == 0 && cap(in.Buf) == 0 {
+				b, berr := mi.marshalOnePass(p, opts)
+				return piface.MarshalOutput{Buf: b}, berr
 			}
 		}
 	}

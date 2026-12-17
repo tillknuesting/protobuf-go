@@ -5,7 +5,9 @@
 package impl
 
 import (
+	"fmt"
 	"math/bits"
+	"unsafe"
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/internal/errors"
@@ -83,14 +85,25 @@ type unmarshalOutput struct {
 // unmarshal is protoreflect.Methods.Unmarshal.
 func (mi *MessageInfo) unmarshal(in protoiface.UnmarshalInput) (protoiface.UnmarshalOutput, error) {
 	var p pointer
-	if ms, ok := in.Message.(*messageState); ok {
+	ms, isState := in.Message.(*messageState)
+	if isState {
 		p = ms.pointer()
 	} else {
 		p = in.Message.(*messageReflectWrapper).pointer()
 	}
 	mi.init()
+	inFlags := in.Flags
+	if inFlags&flags.UnmarshalReset != 0 {
+		inFlags &^= flags.UnmarshalReset
+		if p.IsNil() {
+			panic(fmt.Sprintf("cannot reset invalid %v message", mi.Desc.FullName()))
+		}
+		if !isState || !isZeroAfterHeader(p.p, mi.elemSize) {
+			proto.Reset(in.Message.Interface())
+		}
+	}
 	opts := unmarshalOptions{
-		flags:    in.Flags,
+		flags:    inFlags,
 		resolver: in.Resolver,
 		depth:    in.Depth,
 	}
@@ -106,11 +119,18 @@ func (mi *MessageInfo) unmarshal(in protoiface.UnmarshalInput) (protoiface.Unmar
 			// with zero per-string copies or allocations while never aliasing in.Buf.
 			bufCopy := make([]byte, len(in.Buf))
 			copy(bufCopy, in.Buf)
-			out, err = mi.unmarshalPointerFast(bufCopy, p, 0, opts, nil)
+			if mi.hasChildMessages {
+				var arena decodeArena
+				arena.str.hint = len(in.Buf)
+				arena.aliasStrings = true
+				out, err = mi.unmarshalPointerFast(bufCopy, p, 0, opts, &arena)
+			} else {
+				out, err = mi.unmarshalPointerFast(bufCopy, p, 0, opts, nil)
+			}
 		} else {
-			var slab stringSlab
-			slab.hint = len(in.Buf)
-			out, err = mi.unmarshalPointerFast(in.Buf, p, 0, opts, &slab)
+			var arena decodeArena
+			arena.str.hint = len(in.Buf)
+			out, err = mi.unmarshalPointerFast(in.Buf, p, 0, opts, &arena)
 		}
 	} else {
 		out, err = mi.unmarshalPointer(in.Buf, p, 0, opts)
@@ -122,6 +142,47 @@ func (mi *MessageInfo) unmarshal(in protoiface.UnmarshalInput) (protoiface.Unmar
 	return protoiface.UnmarshalOutput{
 		Flags: flags,
 	}, err
+}
+
+// isZeroAfterHeader reports whether all bytes of a message struct after its
+// leading MessageState header are zero. Freshly allocated structs (new(T)) pass
+// this check in a few nanoseconds with zero writes, zero GC write barriers, and
+// zero per-type Reset() L1i cache misses.
+func isZeroAfterHeader(base unsafe.Pointer, elemSize uintptr) bool {
+	hdr := unsafe.Sizeof(MessageState{})
+	if elemSize <= hdr {
+		return true
+	}
+	off := hdr
+	if unsafe.Sizeof(uintptr(0)) == 8 {
+		var or uint64
+		for ; off+32 <= elemSize; off += 32 {
+			or |= *(*uint64)(unsafe.Add(base, off)) |
+				*(*uint64)(unsafe.Add(base, off+8)) |
+				*(*uint64)(unsafe.Add(base, off+16)) |
+				*(*uint64)(unsafe.Add(base, off+24))
+		}
+		for ; off+8 <= elemSize; off += 8 {
+			or |= *(*uint64)(unsafe.Add(base, off))
+		}
+		if or != 0 {
+			return false
+		}
+	} else {
+		var or uint32
+		for ; off+4 <= elemSize; off += 4 {
+			or |= *(*uint32)(unsafe.Add(base, off))
+		}
+		if or != 0 {
+			return false
+		}
+	}
+	for ; off < elemSize; off++ {
+		if *(*byte)(unsafe.Add(base, off)) != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // errUnknown is returned during unmarshaling to indicate a parse error that
@@ -149,9 +210,9 @@ func (mi *MessageInfo) unmarshalPointer(b []byte, p pointer, groupTag protowire.
 		return mi.unmarshalPointerLazy(b, p, groupTag, opts)
 	}
 	if mi.canFastVM {
-		var slab stringSlab
-		slab.hint = len(b)
-		return mi.unmarshalPointerFast(b, p, groupTag, opts, &slab)
+		var arena decodeArena
+		arena.str.hint = len(b)
+		return mi.unmarshalPointerFast(b, p, groupTag, opts, &arena)
 	}
 	return mi.unmarshalPointerEager(b, p, groupTag, opts)
 }

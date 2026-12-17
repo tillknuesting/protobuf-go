@@ -25,6 +25,10 @@ const LazyUnmarshalExtensions = ProtoLegacy
 
 // Internal SupportFlags bits on protoiface.Methods.Flags.
 const (
+	// SupportUnmarshalReset indicates Unmarshal accepts the internal UnmarshalReset
+	// input flag to perform a fast zero-check reset without dynamic Reset() dispatch.
+	SupportUnmarshalReset uint64 = 1 << 61
+
 	// SupportMarshalOnePass indicates Marshal can perform single-pass
 	// stack-buffered marshaling when given a nil output buffer, skipping Size.
 	SupportMarshalOnePass uint64 = 1 << 62
@@ -32,4 +36,11 @@ const (
 	// SupportNoInitCheck indicates the message and all its transitive fields
 	// have no required fields, so Marshal may skip CheckInitialized.
 	SupportNoInitCheck uint64 = 1 << 63
+)
+
+// Internal UnmarshalInputFlags bit on protoiface.UnmarshalInput.Flags.
+const (
+	// UnmarshalReset instructs MessageInfo.unmarshal to reset the destination
+	// message if it is non-zero before merging wire bytes into it.
+	UnmarshalReset uint8 = 1 << 7
 )

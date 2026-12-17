@@ -8,6 +8,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/internal/encoding/messageset"
 	"google.golang.org/protobuf/internal/errors"
+	"google.golang.org/protobuf/internal/flags"
 	"google.golang.org/protobuf/internal/genid"
 	"google.golang.org/protobuf/internal/pragma"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -59,11 +60,6 @@ type UnmarshalOptions struct {
 //
 // See the [UnmarshalOptions] type if you need more control.
 func Unmarshal(b []byte, m Message) error {
-	if mr, ok := m.(interface{ Reset() }); ok && hasProtoMethods {
-		mr.Reset()
-		_, err := UnmarshalOptions{Merge: true, RecursionLimit: protowire.DefaultRecursionLimit}.unmarshal(b, m.ProtoReflect())
-		return err
-	}
 	_, err := UnmarshalOptions{RecursionLimit: protowire.DefaultRecursionLimit}.unmarshal(b, m.ProtoReflect())
 	return err
 }
@@ -73,12 +69,6 @@ func Unmarshal(b []byte, m Message) error {
 func (o UnmarshalOptions) Unmarshal(b []byte, m Message) error {
 	if o.RecursionLimit == 0 {
 		o.RecursionLimit = protowire.DefaultRecursionLimit
-	}
-	if !o.Merge {
-		if mr, ok := m.(interface{ Reset() }); ok && hasProtoMethods {
-			mr.Reset()
-			o.Merge = true
-		}
 	}
 	_, err := o.unmarshal(b, m.ProtoReflect())
 	return err
@@ -102,12 +92,13 @@ func (o UnmarshalOptions) unmarshal(b []byte, m protoreflect.Message) (out proto
 	if o.Resolver == nil {
 		o.Resolver = protoregistry.GlobalTypes
 	}
-	if !o.Merge {
-		Reset(m.Interface())
-	}
 	if o.RecursionLimit <= 0 {
+		if !o.Merge {
+			Reset(m.Interface())
+		}
 		return out, errRecursionDepth
 	}
+	needReset := !o.Merge
 	allowPartial := o.AllowPartial
 	o.Merge = true
 	o.AllowPartial = true
@@ -119,6 +110,13 @@ func (o UnmarshalOptions) unmarshal(b []byte, m protoreflect.Message) (out proto
 			Buf:      b,
 			Resolver: o.Resolver,
 			Depth:    o.RecursionLimit,
+		}
+		if needReset {
+			if methods.Flags&flags.SupportUnmarshalReset != 0 {
+				in.Flags |= flags.UnmarshalReset
+			} else {
+				Reset(m.Interface())
+			}
 		}
 		if o.DiscardUnknown {
 			in.Flags |= protoiface.UnmarshalDiscardUnknown
@@ -135,6 +133,9 @@ func (o UnmarshalOptions) unmarshal(b []byte, m protoreflect.Message) (out proto
 
 		out, err = methods.Unmarshal(in)
 	} else {
+		if needReset {
+			Reset(m.Interface())
+		}
 		o.RecursionLimit--
 		err = o.unmarshalMessageSlow(b, m)
 	}

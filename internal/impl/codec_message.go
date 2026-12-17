@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
+	"sync/atomic"
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/internal/encoding/messageset"
@@ -37,14 +38,17 @@ type coderMessageInfo struct {
 	presenceOffset offset
 	presenceSize   presenceSize
 
-	elemType        reflect.Type
-	elemSliceType   reflect.Type
-	elemSize        uintptr
-	fastFields      []fastField
-	denseFast       []fastField
-	canFastVM       bool
-	canFastBackward bool
-	hasMultiStrings bool
+	elemType         reflect.Type
+	elemSliceType    reflect.Type
+	elemSize         uintptr
+	slabTypes        [4]atomic.Pointer[reflect.Type] // lazily cached [4]T, [8]T, [16]T, [32]T
+	maxSlabBucket    int8                            // highest bucket keeping slab <= 8 KiB (-1 if disabled)
+	fastFields       []fastField
+	denseFast        []fastField
+	canFastVM        bool
+	canFastBackward  bool
+	hasMultiStrings  bool
+	hasChildMessages bool
 }
 
 type coderFieldInfo struct {

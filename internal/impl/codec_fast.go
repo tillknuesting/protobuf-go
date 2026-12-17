@@ -50,6 +50,8 @@ const (
 	opStringSlice
 	opMapStringStringUTF8
 	opMapStringStringNoUTF8
+	opMapStringInt64UTF8
+	opMapStringInt64NoUTF8
 	opDoublePackedSlice
 	opFloatPackedSlice
 	opInt64PackedSlice
@@ -65,19 +67,93 @@ var isLittleEndian = func() bool {
 }()
 
 // stringSlab coalesces many small decoded string allocations into contiguous
-// noscan byte chunks (<= 1 KiB each), eliminating per-string mallocgc calls
-// and keeping worst-case memory retention bounded while never aliasing wire input.
+// noscan byte chunks (adaptively sized 2 KiB -> 4 KiB -> 8 KiB max), eliminating
+// per-string mallocgc calls and keeping worst-case memory retention strictly
+// bounded (<= 8 KiB) while never aliasing wire input.
 type stringSlab struct {
-	buf  []byte
-	off  int
-	hint int
-	seen bool
+	buf    []byte
+	off    int
+	hint   int
+	chunks uint8
+	seen   bool
 }
 
 func (s *stringSlab) allocUTF8String(sb []byte) (string, bool) {
 	n := len(sb)
+	off := s.off
+	if n > 0 && n <= 32 && len(s.buf)-off >= n {
+		dst := s.buf[off : off+n]
+		if n >= 8 {
+			if n <= 16 {
+				w0 := binary.LittleEndian.Uint64(sb)
+				w1 := binary.LittleEndian.Uint64(sb[n-8:])
+				if (w0|w1)&asciiMask64 == 0 {
+					binary.LittleEndian.PutUint64(dst, w0)
+					binary.LittleEndian.PutUint64(dst[n-8:], w1)
+					s.off = off + n
+					return unsafe.String(&dst[0], n), true
+				}
+			} else {
+				w0 := binary.LittleEndian.Uint64(sb)
+				w1 := binary.LittleEndian.Uint64(sb[8:])
+				w2 := binary.LittleEndian.Uint64(sb[n-16:])
+				w3 := binary.LittleEndian.Uint64(sb[n-8:])
+				if (w0|w1|w2|w3)&asciiMask64 == 0 {
+					binary.LittleEndian.PutUint64(dst, w0)
+					binary.LittleEndian.PutUint64(dst[8:], w1)
+					binary.LittleEndian.PutUint64(dst[n-16:], w2)
+					binary.LittleEndian.PutUint64(dst[n-8:], w3)
+					s.off = off + n
+					return unsafe.String(&dst[0], n), true
+				}
+			}
+		} else if n >= 4 {
+			w0 := binary.LittleEndian.Uint32(sb)
+			w1 := binary.LittleEndian.Uint32(sb[n-4:])
+			if (w0|w1)&asciiMask32 == 0 {
+				binary.LittleEndian.PutUint32(dst, w0)
+				binary.LittleEndian.PutUint32(dst[n-4:], w1)
+				s.off = off + n
+				return unsafe.String(&dst[0], n), true
+			}
+		} else {
+			b0 := sb[0]
+			acc := b0
+			if n >= 2 {
+				acc |= sb[1]
+				if n == 3 {
+					acc |= sb[2]
+				}
+			}
+			if acc < 0x80 {
+				dst[0] = b0
+				if n >= 2 {
+					dst[1] = sb[1]
+					if n == 3 {
+						dst[2] = sb[2]
+					}
+				}
+				s.off = off + n
+				return unsafe.String(&dst[0], n), true
+			}
+		}
+	}
+	return s.allocUTF8StringSlow(sb)
+}
+
+//go:noinline
+func (s *stringSlab) allocUTF8StringSlow(sb []byte) (string, bool) {
+	n := len(sb)
 	if n == 0 {
 		return "", true
+	}
+	if len(s.buf)-s.off >= n {
+		off := s.off
+		if !copyAndValidateUTF8Bytes(s.buf[off:], sb) {
+			return "", false
+		}
+		s.off = off + n
+		return unsafe.String(&s.buf[off], n), true
 	}
 	if n > 512 {
 		if !validUTF8Bytes(sb) {
@@ -85,30 +161,31 @@ func (s *stringSlab) allocUTF8String(sb []byte) (string, bool) {
 		}
 		return string(sb), true
 	}
-	if len(s.buf)-s.off < n {
-		if s.buf == nil && s.hint > 1024 && !s.seen {
-			s.seen = true
-			if !validUTF8Bytes(sb) {
-				return "", false
-			}
-			return string(sb), true
+	if s.buf == nil && s.hint > 1024 && !s.seen {
+		s.seen = true
+		if !validUTF8Bytes(sb) {
+			return "", false
 		}
-		capSz := s.hint
-		if capSz > 1024 {
-			capSz = 1024
-		}
-		if capSz < n {
-			capSz = n
-		}
-		s.buf = make([]byte, capSz)
-		s.off = 0
+		return string(sb), true
 	}
-	off := s.off
-	if !copyAndValidateUTF8Bytes(s.buf[off:], sb) {
+	maxCap := 2048 << s.chunks // 2 KiB -> 4 KiB -> 8 KiB
+	if s.chunks < 2 {
+		s.chunks++
+	}
+	capSz := s.hint
+	if capSz > maxCap {
+		capSz = maxCap
+	}
+	if capSz < n {
+		capSz = n
+	}
+	buf := make([]byte, capSz)
+	if !copyAndValidateUTF8Bytes(buf, sb) {
 		return "", false
 	}
-	s.off = off + n
-	return unsafe.String(&s.buf[off], n), true
+	s.buf = buf
+	s.off = n
+	return unsafe.String(&buf[0], n), true
 }
 
 func (s *stringSlab) allocString(sb []byte) string {
@@ -135,32 +212,307 @@ func (s *stringSlab) allocStringSlow(sb []byte) string {
 		s.seen = true
 		return string(sb)
 	}
+	maxCap := 2048 << s.chunks
+	if s.chunks < 2 {
+		s.chunks++
+	}
 	capSz := s.hint
-	if capSz > 1024 {
-		capSz = 1024
+	if capSz > maxCap {
+		capSz = maxCap
 	}
 	if capSz < n {
 		capSz = n
 	}
-	s.buf = make([]byte, capSz)
-	copy(s.buf, sb)
+	buf := make([]byte, capSz)
+	copy(buf, sb)
+	s.buf = buf
 	s.off = n
-	return unsafe.String(&s.buf[0], n)
+	return unsafe.String(&buf[0], n)
+}
+
+// slabArrayType returns a lazily-cached reflect.Type for [4<<bucket]T (4, 8, 16, or 32).
+// Allocating [N]T via reflect.New avoids reflect.MakeSlice's extra SliceHeader allocation
+// and provides exact GC pointer metadata for every struct element.
+func (mi *MessageInfo) slabArrayType(bucket int) reflect.Type {
+	if p := mi.slabTypes[bucket].Load(); p != nil {
+		return *p
+	}
+	t := reflect.ArrayOf(4<<bucket, mi.elemType)
+	mi.slabTypes[bucket].Store(&t)
+	return t
+}
+
+type structSlabEntry struct {
+	mi     *MessageInfo
+	base   unsafe.Pointer // always points to element 0 of [cap]T (never past-the-end!)
+	idx    int
+	cap    int
+	bucket int8
+}
+
+// decodeArena is a stack-allocated, per-Unmarshal bounded slab allocator.
+// Every slab is a normal GC-managed object of strictly bounded size (<= 8 KiB
+// for strings and structs, <= 2 KiB for []string, <= 1 KiB for []*T), never
+// pooled across Unmarshal calls, and slice slabs use 3-index slicing (cap == len)
+// so caller appends never overwrite neighboring slices.
+type decodeArena struct {
+	str          stringSlab
+	aliasStrings bool
+	ptrBuf       []pointer
+	ptrOff       int
+	ptrSeen      bool
+	strBuf       []string
+	strOff       int
+	strSeen      bool
+	nStruct      int
+	structs      [8]structSlabEntry
+}
+
+func (a *decodeArena) allocStruct(cmi *MessageInfo) pointer {
+	if a == nil || cmi.maxSlabBucket < 0 {
+		return pointerOfValue(reflect.New(cmi.elemType))
+	}
+	for i := 0; i < a.nStruct; i++ {
+		e := &a.structs[i]
+		if e.mi == cmi {
+			if e.idx < e.cap {
+				p := unsafe.Add(e.base, uintptr(e.idx)*cmi.elemSize)
+				e.idx++
+				return pointer{p: p}
+			}
+			return a.refillStructSlab(e, cmi)
+		}
+	}
+	return a.firstStructAlloc(cmi)
+}
+
+//go:noinline
+func (a *decodeArena) firstStructAlloc(cmi *MessageInfo) pointer {
+	if a.nStruct < len(a.structs) {
+		initBucket := int8(0)
+		if a.str.hint >= 4096 && cmi.maxSlabBucket >= 1 {
+			initBucket = 1 // 8 -> 16 -> 32 for large messages
+		}
+		a.structs[a.nStruct] = structSlabEntry{
+			mi:     cmi,
+			bucket: initBucket,
+		}
+		a.nStruct++
+	}
+	return pointerOfValue(reflect.New(cmi.elemType))
+}
+
+//go:noinline
+func (a *decodeArena) refillStructSlab(e *structSlabEntry, cmi *MessageInfo) pointer {
+	b := e.bucket
+	if b > cmi.maxSlabBucket {
+		b = cmi.maxSlabBucket
+	}
+	n := 4 << b
+	base := pointerOfValue(reflect.New(cmi.slabArrayType(int(b)))).p
+	e.base = base
+	e.idx = 1
+	e.cap = n
+	if e.bucket < cmi.maxSlabBucket {
+		e.bucket++
+	}
+	return pointer{p: base}
+}
+
+// getStructSlab returns the structSlabEntry for cmi so repeated-message loops can
+// bump-allocate inline without per-element linear scans or function calls.
+// Returns nil on the very first 1-element occurrence (recording cmi for subsequent calls)
+// or if the inline table is full.
+func (a *decodeArena) getStructSlab(cmi *MessageInfo, count int) *structSlabEntry {
+	var target int8
+	if count >= 4 {
+		for b := int8(1); b <= cmi.maxSlabBucket; b++ {
+			if (4 << b) <= count {
+				target = b
+			}
+		}
+	}
+	for i := 0; i < a.nStruct; i++ {
+		e := &a.structs[i]
+		if e.mi == cmi {
+			if e.bucket < target {
+				e.bucket = target
+			}
+			return e
+		}
+	}
+	if a.nStruct >= len(a.structs) {
+		return nil
+	}
+	idx := a.nStruct
+	a.nStruct++
+	if count <= 1 {
+		initBucket := int8(0)
+		if a.str.hint >= 4096 && cmi.maxSlabBucket >= 1 {
+			initBucket = 1
+		}
+		a.structs[idx] = structSlabEntry{mi: cmi, bucket: initBucket}
+		return nil // allocate single element on first occurrence
+	}
+	a.structs[idx] = structSlabEntry{mi: cmi, bucket: target}
+	return &a.structs[idx]
+}
+
+func (a *decodeArena) allocPtrSlice(n int) []pointer {
+	if a == nil || n > 16 {
+		return make([]pointer, 0, n)
+	}
+	if !a.ptrSeen {
+		a.ptrSeen = true
+		return make([]pointer, 0, n)
+	}
+	if len(a.ptrBuf)-a.ptrOff < n {
+		a.ptrBuf = make([]pointer, 64) // 512 B bounded slab
+		a.ptrOff = 0
+	}
+	off := a.ptrOff
+	a.ptrOff = off + n
+	return a.ptrBuf[off : off : off+n]
+}
+
+func (a *decodeArena) allocStrSlice(n int) []string {
+	if a == nil || n > 16 {
+		return make([]string, 0, n)
+	}
+	if !a.strSeen {
+		a.strSeen = true
+		return make([]string, 0, n)
+	}
+	if len(a.strBuf)-a.strOff < n {
+		a.strBuf = make([]string, 64) // 1 KiB bounded slab
+		a.strOff = 0
+	}
+	off := a.strOff
+	a.strOff = off + n
+	return a.strBuf[off : off : off+n]
+}
+
+// countPackedVarints counts bytes with MSB==0 in vb using 4x8-byte unrolled SWAR batching.
+// Each outer batch sums at most 7*4 = 28 words (max 28*8 = 224 <= 255) so no byte lane overflows.
+func countPackedVarints(vb []byte) int {
+	cnt := 0
+	for len(vb) >= 32 {
+		var acc uint64
+		for k := 0; k < 7 && len(vb) >= 32; k++ {
+			w0 := binary.LittleEndian.Uint64(vb)
+			w1 := binary.LittleEndian.Uint64(vb[8:])
+			w2 := binary.LittleEndian.Uint64(vb[16:])
+			w3 := binary.LittleEndian.Uint64(vb[24:])
+			acc += ((^w0 >> 7) & 0x0101010101010101) +
+				((^w1 >> 7) & 0x0101010101010101) +
+				((^w2 >> 7) & 0x0101010101010101) +
+				((^w3 >> 7) & 0x0101010101010101)
+			vb = vb[32:]
+		}
+		cnt += int((acc * 0x0101010101010101) >> 56)
+	}
+	var acc uint64
+	for len(vb) >= 8 {
+		w := binary.LittleEndian.Uint64(vb)
+		acc += (^w >> 7) & 0x0101010101010101
+		vb = vb[8:]
+	}
+	if acc != 0 {
+		cnt += int((acc * 0x0101010101010101) >> 56)
+	}
+	for _, c := range vb {
+		if c < 0x80 {
+			cnt++
+		}
+	}
+	return cnt
+}
+
+// decodePackedInt64 decodes packed varint int64 values into dst (len(dst) == countPackedVarints(vb)).
+// Pure leaf function (zero nested calls -> zero stack spills in the hot loop).
+// Caller must verify len(vb) > 0 && vb[len(vb)-1] < 0x80 before calling.
+func decodePackedInt64(dst []int64, vb []byte) bool {
+	for idx := range dst {
+		if len(vb) >= 10 {
+			w := binary.LittleEndian.Uint64(vb)
+			if w&0x80 == 0 {
+				dst[idx] = int64(w & 0x7f)
+				vb = vb[1:]
+				continue
+			}
+			m := ^w & 0x8080808080808080
+			if m != 0 {
+				lowMask := m ^ (m - 1)
+				x := w & lowMask
+				x = (x & 0x007f007f007f007f) | ((x & 0x7f007f007f007f00) >> 1)
+				x = (x & 0x00003fff00003fff) | ((x & 0x3fff00003fff0000) >> 2)
+				x = (x & 0x000000000fffffff) | ((x & 0x0fffffff00000000) >> 4)
+				dst[idx] = int64(x)
+				step := (bits.TrailingZeros64(m) >> 3) + 1
+				vb = vb[step:]
+				continue
+			}
+			// 9- or 10-byte varint (all 8 bytes in w have MSB==1).
+			x := (w & 0x007f007f007f007f) | ((w & 0x7f007f007f007f00) >> 1)
+			x = (x & 0x00003fff00003fff) | ((x & 0x3fff00003fff0000) >> 2)
+			x = (x & 0x000000000fffffff) | ((x & 0x0fffffff00000000) >> 4)
+			b8 := vb[8]
+			if b8 < 0x80 {
+				dst[idx] = int64(x | uint64(b8)<<56)
+				vb = vb[9:]
+				continue
+			}
+			b9 := vb[9]
+			if b9 > 1 {
+				return false
+			}
+			dst[idx] = int64(x | uint64(b8&0x7f)<<56 | uint64(b9)<<63)
+			vb = vb[10:]
+			continue
+		}
+		if len(vb) == 0 {
+			return false
+		}
+		if vb[0] < 0x80 {
+			dst[idx] = int64(vb[0])
+			vb = vb[1:]
+			continue
+		}
+		var v uint64
+		var shift uint
+		found := false
+		for k := 0; k < len(vb); k++ {
+			c := vb[k]
+			if shift >= 64 || (shift == 63 && c > 1) {
+				return false
+			}
+			v |= uint64(c&0x7f) << shift
+			if c < 0x80 {
+				dst[idx] = int64(v)
+				vb = vb[k+1:]
+				found = true
+				break
+			}
+			shift += 7
+		}
+		if !found {
+			return false
+		}
+	}
+	return len(vb) == 0
 }
 
 // countConsecutiveLenDelim counts how many consecutive length-delimited fields
 // with the same 1-byte tagByte start at b (where the first tagByte was already consumed).
 func countConsecutiveLenDelim(b []byte, tagByte byte) int {
 	count := 1
-	i := 0
-	blen := len(b)
-	for {
-		if i >= blen {
-			return count
-		}
+	i := uint(0)
+	blen := uint(len(b))
+	for i < blen {
 		var l uint64
-		if b[i] < 0x80 {
-			l = uint64(b[i])
+		c := b[i]
+		if c < 0x80 {
+			l = uint64(c)
 			i++
 		} else {
 			var n int
@@ -168,18 +520,19 @@ func countConsecutiveLenDelim(b []byte, tagByte byte) int {
 			if n < 0 {
 				return count
 			}
-			i += n
+			i += uint(n)
 		}
 		if l > uint64(blen-i) {
 			return count
 		}
-		i += int(l)
+		i += uint(l)
 		if i >= blen || b[i] != tagByte {
 			return count
 		}
 		i++
 		count++
 	}
+	return count
 }
 
 const (
@@ -225,6 +578,12 @@ func classifyFastOp(fd protoreflect.FieldDescriptor, ft reflect.Type, childMI *M
 			if !keyUTF8 && !valUTF8 {
 				return opMapStringStringNoUTF8
 			}
+		}
+		if ft == typeMapStringInt64 && fd.MapKey().Kind() == protoreflect.StringKind && fd.MapValue().Kind() == protoreflect.Int64Kind {
+			if strs.EnforceUTF8(fd.MapKey()) {
+				return opMapStringInt64UTF8
+			}
+			return opMapStringInt64NoUTF8
 		}
 		return opFallback
 	case fd.Cardinality() == protoreflect.Repeated:
@@ -353,10 +712,18 @@ func classifyFastOp(fd protoreflect.FieldDescriptor, ft reflect.Type, childMI *M
 }
 
 func (mi *MessageInfo) initFastTables() {
+	mi.maxSlabBucket = -1
 	if mi.GoReflectType != nil && mi.GoReflectType.Kind() == reflect.Ptr {
 		mi.elemType = mi.GoReflectType.Elem()
 		mi.elemSliceType = reflect.SliceOf(mi.elemType)
 		mi.elemSize = mi.elemType.Size()
+		if mi.elemSize > 0 {
+			for b := int8(0); b < 4; b++ {
+				if uintptr(4<<b)*mi.elemSize <= 8192 {
+					mi.maxSlabBucket = b
+				}
+			}
+		}
 	}
 	if mi.isMessageSet {
 		return
@@ -367,6 +734,7 @@ func (mi *MessageInfo) initFastTables() {
 	mi.fastFields = make([]fastField, n)
 	allFast := !mi.extensionOffset.IsValid()
 	strFieldScore := 0
+	hasChildMsgs := false
 	for i, cf := range mi.orderedCoderFields {
 		fd := fields.ByNumber(cf.num)
 		var op fastOp
@@ -382,8 +750,11 @@ func (mi *MessageInfo) initFastTables() {
 		switch op {
 		case opStringNoZeroUTF8, opStringNoZero:
 			strFieldScore++
-		case opStringSliceUTF8, opStringSlice, opMapStringStringUTF8, opMapStringStringNoUTF8, opMessage, opMessageSlice, opOpaqueMessageSlice:
+		case opStringSliceUTF8, opStringSlice, opMapStringStringUTF8, opMapStringStringNoUTF8, opMapStringInt64UTF8, opMapStringInt64NoUTF8:
 			strFieldScore += 2
+		case opMessage, opMessageSlice, opOpaqueMessageSlice:
+			strFieldScore += 2
+			hasChildMsgs = true
 		}
 		var fl uint8
 		if cf.funcs.isInit != nil {
@@ -411,11 +782,15 @@ func (mi *MessageInfo) initFastTables() {
 	mi.canFastVM = !hasPresOrLazy
 	mi.canFastBackward = allFast && mi.sizecacheOffset.IsValid()
 	mi.hasMultiStrings = strFieldScore >= 2
+	mi.hasChildMessages = hasChildMsgs
 	if !mi.needsInitCheck {
 		mi.methods.Flags |= flags.SupportNoInitCheck
 	}
 	if mi.canFastBackward {
 		mi.methods.Flags |= flags.SupportMarshalOnePass
+	}
+	if mi.elemSize >= unsafe.Sizeof(MessageState{}) {
+		mi.methods.Flags |= flags.SupportUnmarshalReset
 	}
 
 	// Build contiguous dense lookup table for Unmarshal.
@@ -469,8 +844,12 @@ func (mi *MessageInfo) sizePointerFast(p pointer, opts marshalOptions) (size int
 		switch f.op {
 		case opStringNoZeroUTF8, opStringNoZero:
 			v := *(*string)(fp)
-			if len(v) > 0 {
-				size += int(f.tagsize) + sizeVarintFast(uint64(len(v))) + len(v)
+			if lv := len(v); lv > 0 {
+				if lv < 0x80 {
+					size += int(f.tagsize) + 1 + lv
+				} else {
+					size += int(f.tagsize) + sizeVarintFast(uint64(lv)) + lv
+				}
 			}
 		case opInt64NoZero:
 			v := *(*int64)(fp)
@@ -558,14 +937,33 @@ func (mi *MessageInfo) sizePointerFast(p pointer, opts marshalOptions) (size int
 			s := *(*[]string)(fp)
 			ts := int(f.tagsize)
 			for _, v := range s {
-				size += ts + sizeVarintFast(uint64(len(v))) + len(v)
+				if lv := len(v); lv < 0x80 {
+					size += ts + 1 + lv
+				} else {
+					size += ts + sizeVarintFast(uint64(lv)) + lv
+				}
 			}
 		case opMapStringStringUTF8, opMapStringStringNoUTF8:
 			m := *(*map[string]string)(fp)
 			if len(m) > 0 {
 				ts := int(f.tagsize)
+				ts5 := ts + 5
 				for k, v := range m {
-					es := 1 + sizeVarintFast(uint64(len(k))) + len(k) + 1 + sizeVarintFast(uint64(len(v))) + len(v)
+					lk, lv := len(k), len(v)
+					if lk+lv < 124 {
+						size += ts5 + lk + lv
+					} else {
+						es := 1 + sizeVarintFast(uint64(lk)) + lk + 1 + sizeVarintFast(uint64(lv)) + lv
+						size += ts + sizeVarintFast(uint64(es)) + es
+					}
+				}
+			}
+		case opMapStringInt64UTF8, opMapStringInt64NoUTF8:
+			m := *(*map[string]int64)(fp)
+			if len(m) > 0 {
+				ts := int(f.tagsize)
+				for k, v := range m {
+					es := 1 + sizeVarintFast(uint64(len(k))) + len(k) + 1 + sizeVarintFast(uint64(v))
 					size += ts + sizeVarintFast(uint64(es)) + es
 				}
 			}
@@ -1202,8 +1600,37 @@ func (mi *MessageInfo) marshalBackward(buf []byte, pos int, p pointer, opts mars
 				}
 			} else {
 				for k, v := range m {
+					lk, lv := len(k), len(v)
+					if wt < 0x80 && lk+lv < 124 {
+						total := lk + lv + 6
+						if pos < total {
+							return 0, errSizeMismatch
+						}
+						pos -= total
+						dst := buf[pos : pos+total]
+						dst[0] = byte(wt)
+						dst[1] = byte(lk + lv + 4)
+						dst[2] = 0x0a
+						dst[3] = byte(lk)
+						if checkUTF8 {
+							if !copyAndValidateUTF8String(dst[4:], k) {
+								return 0, errInvalidUTF8{}
+							}
+						} else {
+							copy(dst[4:], k)
+						}
+						dst[4+lk] = 0x12
+						dst[5+lk] = byte(lv)
+						if checkUTF8 {
+							if !copyAndValidateUTF8String(dst[6+lk:], v) {
+								return 0, errInvalidUTF8{}
+							}
+						} else {
+							copy(dst[6+lk:], v)
+						}
+						continue
+					}
 					end := pos
-					lv := len(v)
 					if pos < lv {
 						return 0, errSizeMismatch
 					}
@@ -1228,6 +1655,148 @@ func (mi *MessageInfo) marshalBackward(buf []byte, pos int, p pointer, opts mars
 						}
 						pos--
 						buf[pos] = 0x12
+					}
+					if pos < lk {
+						return 0, errSizeMismatch
+					}
+					pos -= lk
+					if checkUTF8 {
+						if !copyAndValidateUTF8String(buf[pos:], k) {
+							return 0, errInvalidUTF8{}
+						}
+					} else {
+						copy(buf[pos:], k)
+					}
+					if lk < 0x80 {
+						if pos < 2 {
+							return 0, errSizeMismatch
+						}
+						pos -= 2
+						buf[pos] = 0x0a
+						buf[pos+1] = byte(lk)
+					} else {
+						if pos = putVarintBackwardSlow(buf, pos, uint64(lk)); pos < 1 {
+							return 0, errSizeMismatch
+						}
+						pos--
+						buf[pos] = 0x0a
+					}
+					el := end - pos
+					if el < 0x80 {
+						if pos < 1 {
+							return 0, errSizeMismatch
+						}
+						pos--
+						buf[pos] = byte(el)
+					} else if pos = putVarintBackwardSlow(buf, pos, uint64(el)); pos < 0 {
+						return 0, errSizeMismatch
+					}
+					if wt < 0x80 {
+						if pos < 1 {
+							return 0, errSizeMismatch
+						}
+						pos--
+						buf[pos] = byte(wt)
+					} else if pos = putVarintBackwardSlow(buf, pos, uint64(wt)); pos < 0 {
+						return 0, errSizeMismatch
+					}
+				}
+			}
+			continue
+		case opMapStringInt64UTF8, opMapStringInt64NoUTF8:
+			m := *(*map[string]int64)(fp)
+			if len(m) == 0 {
+				continue
+			}
+			checkUTF8 := f.op == opMapStringInt64UTF8
+			wt := f.wiretag
+			if opts.Deterministic() {
+				keys := make([]string, 0, len(m))
+				for k := range m {
+					keys = append(keys, k)
+				}
+				slices.Sort(keys)
+				for j := len(keys) - 1; j >= 0; j-- {
+					k := keys[j]
+					v := uint64(m[k])
+					end := pos
+					if v < 0x80 {
+						if pos < 2 {
+							return 0, errSizeMismatch
+						}
+						pos -= 2
+						buf[pos] = 0x10
+						buf[pos+1] = byte(v)
+					} else {
+						if pos = putVarintBackwardSlow(buf, pos, v); pos < 1 {
+							return 0, errSizeMismatch
+						}
+						pos--
+						buf[pos] = 0x10
+					}
+					lk := len(k)
+					if pos < lk {
+						return 0, errSizeMismatch
+					}
+					pos -= lk
+					if checkUTF8 {
+						if !copyAndValidateUTF8String(buf[pos:], k) {
+							return 0, errInvalidUTF8{}
+						}
+					} else {
+						copy(buf[pos:], k)
+					}
+					if lk < 0x80 {
+						if pos < 2 {
+							return 0, errSizeMismatch
+						}
+						pos -= 2
+						buf[pos] = 0x0a
+						buf[pos+1] = byte(lk)
+					} else {
+						if pos = putVarintBackwardSlow(buf, pos, uint64(lk)); pos < 1 {
+							return 0, errSizeMismatch
+						}
+						pos--
+						buf[pos] = 0x0a
+					}
+					el := end - pos
+					if el < 0x80 {
+						if pos < 1 {
+							return 0, errSizeMismatch
+						}
+						pos--
+						buf[pos] = byte(el)
+					} else if pos = putVarintBackwardSlow(buf, pos, uint64(el)); pos < 0 {
+						return 0, errSizeMismatch
+					}
+					if wt < 0x80 {
+						if pos < 1 {
+							return 0, errSizeMismatch
+						}
+						pos--
+						buf[pos] = byte(wt)
+					} else if pos = putVarintBackwardSlow(buf, pos, uint64(wt)); pos < 0 {
+						return 0, errSizeMismatch
+					}
+				}
+			} else {
+				for k, sv := range m {
+					v := uint64(sv)
+					end := pos
+					if v < 0x80 {
+						if pos < 2 {
+							return 0, errSizeMismatch
+						}
+						pos -= 2
+						buf[pos] = 0x10
+						buf[pos+1] = byte(v)
+					} else {
+						if pos = putVarintBackwardSlow(buf, pos, v); pos < 1 {
+							return 0, errSizeMismatch
+						}
+						pos--
+						buf[pos] = 0x10
 					}
 					lk := len(k)
 					if pos < lk {
@@ -1383,7 +1952,7 @@ func (mi *MessageInfo) marshalBackward(buf []byte, pos int, p pointer, opts mars
 // unmarshalPointerFast is a compact table-driven opcode VM for eager unmarshaling.
 // It keeps all common scalar, string, message, repeated-message, and map<string,string>
 // decoding inline inside a single L1i-resident loop with zero indirect function calls.
-func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protowire.Number, opts unmarshalOptions, slab *stringSlab) (out unmarshalOutput, err error) {
+func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protowire.Number, opts unmarshalOptions, arena *decodeArena) (out unmarshalOutput, err error) {
 	initialized := true
 	var requiredMask uint64
 	var exts *map[int32]ExtensionField
@@ -1395,7 +1964,11 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 	dense := mi.denseFast
 	denseLen := uint64(len(dense))
 	alias := opts.AliasStringsAndBytes()
-	aliasStrings := alias || slab == nil
+	aliasStrings := alias || arena == nil || arena.aliasStrings
+	var slab *stringSlab
+	if !aliasStrings {
+		slab = &arena.str
+	}
 	start := len(b)
 
 	for len(b) > 0 {
@@ -1522,6 +2095,20 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 					} else if len(b) >= 2 && b[1] < 0x80 {
 						v = uint64(b[0]&0x7f) | uint64(b[1])<<7
 						vn = 2
+					} else if len(b) >= 8 {
+						w := binary.LittleEndian.Uint64(b)
+						if m := ^w & 0x8080808080808080; m != 0 {
+							x := w & (m ^ (m - 1))
+							x = (x & 0x007f007f007f007f) | ((x & 0x7f007f007f007f00) >> 1)
+							x = (x & 0x00003fff00003fff) | ((x & 0x3fff00003fff0000) >> 2)
+							v = (x & 0x000000000fffffff) | ((x & 0x0fffffff00000000) >> 4)
+							vn = (bits.TrailingZeros64(m) >> 3) + 1
+						} else {
+							v, vn = protowire.ConsumeVarint(b)
+							if vn < 0 {
+								return out, errDecode
+							}
+						}
 					} else {
 						var shift uint
 						for vn = 0; vn < len(b); vn++ {
@@ -1632,7 +2219,7 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 					child := fptr.Elem()
 					if child.IsNil() {
 						cmi.init()
-						child = pointerOfValue(reflect.New(cmi.elemType))
+						child = arena.allocStruct(cmi)
 						fptr.SetPointer(child)
 					} else {
 						cmi.init()
@@ -1645,7 +2232,7 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 						}
 						childOpts := opts
 						childOpts.depth--
-						o, merr = cmi.unmarshalPointerFast(b[sn:sn+int(slen)], child, 0, childOpts, slab)
+						o, merr = cmi.unmarshalPointerFast(b[sn:sn+int(slen)], child, 0, childOpts, arena)
 					} else {
 						o, merr = cmi.unmarshalPointer(b[sn:sn+int(slen)], child, 0, opts)
 					}
@@ -1681,82 +2268,18 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 					if f.wiretag < 0x80 {
 						count = countConsecutiveLenDelim(b, byte(f.wiretag))
 					}
-					if count > 1 {
+					oldLen := len(*sp)
+					if *sp == nil {
+						*sp = arena.allocPtrSlice(count)
+					} else {
 						*sp = slices.Grow(*sp, count)
 					}
-					rem := count
-					for rem > 0 {
-						var batchBase pointer
-						batchN := 1
-						if rem > 1 && cmi.elemSize > 0 {
-							batchN = rem
-							if batchN > 32 {
-								batchN = 32
-							}
-							batchBase = pointerOfValue(reflect.MakeSlice(cmi.elemSliceType, batchN, batchN))
-						}
-						for k := 0; k < batchN; k++ {
-							if rem < count {
-								b = b[1:] // skip consecutive matching 1-byte tag
-							}
-							var slen uint64
-							var sn int
-							if len(b) >= 1 && b[0] < 0x80 {
-								slen = uint64(b[0])
-								sn = 1
-							} else {
-								slen, sn = protowire.ConsumeVarint(b)
-								if sn < 0 {
-									return out, errDecode
-								}
-							}
-							if slen > uint64(len(b)-sn) {
-								return out, errDecode
-							}
-							var child pointer
-							if batchN > 1 {
-								child = pointer{p: unsafe.Add(batchBase.p, uintptr(k)*cmi.elemSize)}
-							} else {
-								child = pointerOfValue(reflect.New(cmi.elemType))
-							}
-							var o unmarshalOutput
-							var merr error
-							if cmi.canFastVM {
-								if opts.depth <= 0 {
-									return out, errRecursionDepth
-								}
-								childOpts := opts
-								childOpts.depth--
-								o, merr = cmi.unmarshalPointerFast(b[sn:sn+int(slen)], child, 0, childOpts, slab)
-							} else {
-								o, merr = cmi.unmarshalPointer(b[sn:sn+int(slen)], child, 0, opts)
-							}
-							if merr != nil {
-								return out, merr
-							}
-							if f.flags&fastFlagHasInitCheck != 0 && !o.initialized {
-								initialized = false
-							}
-							*sp = append(*sp, child)
-							b = b[sn+int(slen):]
-							rem--
-						}
+					var slabEntry *structSlabEntry
+					if arena != nil && cmi.maxSlabBucket >= 0 {
+						slabEntry = arena.getStructSlab(cmi, count)
 					}
-					continue
-
-				case opStringSliceUTF8, opStringSlice:
-					if wtyp != protowire.BytesType {
-						goto handleUnknown
-					}
-					sp := (*[]string)(fp)
-					checkUTF8 := f.op == opStringSliceUTF8
-					count := 1
-					if f.wiretag < 0x80 {
-						count = countConsecutiveLenDelim(b, byte(f.wiretag))
-					}
-					if count > 1 {
-						*sp = slices.Grow(*sp, count)
-					}
+					elemSize := cmi.elemSize
+					s := (*sp)[:oldLen+count]
 					for k := 0; k < count; k++ {
 						if k > 0 {
 							b = b[1:] // skip consecutive matching 1-byte tag
@@ -1769,29 +2292,108 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 						} else {
 							slen, sn = protowire.ConsumeVarint(b)
 							if sn < 0 {
+								*sp = s[:oldLen+k]
 								return out, errDecode
 							}
 						}
 						if slen > uint64(len(b)-sn) {
+							*sp = s[:oldLen+k]
+							return out, errDecode
+						}
+						var child pointer
+						if slabEntry != nil {
+							if slabEntry.idx < slabEntry.cap {
+								child = pointer{p: unsafe.Add(slabEntry.base, uintptr(slabEntry.idx)*elemSize)}
+								slabEntry.idx++
+							} else {
+								child = arena.refillStructSlab(slabEntry, cmi)
+							}
+						} else {
+							child = pointerOfValue(reflect.New(cmi.elemType))
+						}
+						var o unmarshalOutput
+						var merr error
+						if cmi.canFastVM {
+							if opts.depth <= 0 {
+								*sp = s[:oldLen+k]
+								return out, errRecursionDepth
+							}
+							childOpts := opts
+							childOpts.depth--
+							o, merr = cmi.unmarshalPointerFast(b[sn:sn+int(slen)], child, 0, childOpts, arena)
+						} else {
+							o, merr = cmi.unmarshalPointer(b[sn:sn+int(slen)], child, 0, opts)
+						}
+						if merr != nil {
+							*sp = s[:oldLen+k]
+							return out, merr
+						}
+						if f.flags&fastFlagHasInitCheck != 0 && !o.initialized {
+							initialized = false
+						}
+						s[oldLen+k] = child
+						b = b[sn+int(slen):]
+					}
+					*sp = s
+					continue
+
+				case opStringSliceUTF8, opStringSlice:
+					if wtyp != protowire.BytesType {
+						goto handleUnknown
+					}
+					sp := (*[]string)(fp)
+					checkUTF8 := f.op == opStringSliceUTF8
+					count := 1
+					if f.wiretag < 0x80 {
+						count = countConsecutiveLenDelim(b, byte(f.wiretag))
+					}
+					oldLen := len(*sp)
+					if *sp == nil {
+						*sp = arena.allocStrSlice(count)
+					} else {
+						*sp = slices.Grow(*sp, count)
+					}
+					s := (*sp)[:oldLen+count]
+					for k := 0; k < count; k++ {
+						if k > 0 {
+							b = b[1:] // skip consecutive matching 1-byte tag
+						}
+						var slen uint64
+						var sn int
+						if len(b) >= 1 && b[0] < 0x80 {
+							slen = uint64(b[0])
+							sn = 1
+						} else {
+							slen, sn = protowire.ConsumeVarint(b)
+							if sn < 0 {
+								*sp = s[:oldLen+k]
+								return out, errDecode
+							}
+						}
+						if slen > uint64(len(b)-sn) {
+							*sp = s[:oldLen+k]
 							return out, errDecode
 						}
 						sb := b[sn : sn+int(slen)]
 						if aliasStrings {
 							if checkUTF8 && !validUTF8Bytes(sb) {
+								*sp = s[:oldLen+k]
 								return out, errInvalidUTF8{}
 							}
-							*sp = append(*sp, strs.UnsafeString(sb))
+							s[oldLen+k] = strs.UnsafeString(sb)
 						} else if checkUTF8 {
-							s, ok := slab.allocUTF8String(sb)
+							str, ok := slab.allocUTF8String(sb)
 							if !ok {
+								*sp = s[:oldLen+k]
 								return out, errInvalidUTF8{}
 							}
-							*sp = append(*sp, s)
+							s[oldLen+k] = str
 						} else {
-							*sp = append(*sp, slab.allocString(sb))
+							s[oldLen+k] = slab.allocString(sb)
 						}
 						b = b[sn+int(slen):]
 					}
+					*sp = s
 					continue
 
 				case opMapStringStringUTF8, opMapStringStringNoUTF8:
@@ -1809,21 +2411,65 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 						goto handleUnknown
 					}
 					count := 1
-					if f.wiretag < 0x80 {
-						count = countConsecutiveLenDelim(b, byte(f.wiretag))
-					}
 					if *mp == nil {
+						if f.wiretag < 0x80 {
+							count = countConsecutiveLenDelim(b, byte(f.wiretag))
+						}
 						if count <= 8 {
 							*mp = make(map[string]string)
 						} else {
 							*mp = make(map[string]string, count)
 						}
+					} else if f.wiretag < 0x80 {
+						count = countConsecutiveLenDelim(b, byte(f.wiretag))
 					}
 					m := *mp
 					checkUTF8 := f.op == opMapStringStringUTF8
 					for k := 0; k < count; k++ {
 						if k > 0 {
 							b = b[1:] // skip consecutive matching 1-byte tag
+						}
+						// Single-shot fast path for canonical [entryLen<128][0x0a][kl<128][key][0x12][vl<128][val] entries.
+						if len(b) >= 1 && b[0] < 0x80 {
+							el := int(b[0])
+							if 1+el <= len(b) {
+								eb := b[1 : 1+el]
+								if len(eb) >= 4 && eb[0] == 0x0a && eb[1] < 0x80 {
+									kl := int(eb[1])
+									voff := 2 + kl
+									if voff+2 <= len(eb) && eb[voff] == 0x12 && eb[voff+1] < 0x80 {
+										vl := int(eb[voff+1])
+										if voff+2+vl == len(eb) {
+											kb := eb[2:voff]
+											vb := eb[voff+2:]
+											var key, val string
+											if aliasStrings {
+												if checkUTF8 && (!validUTF8Bytes(kb) || !validUTF8Bytes(vb)) {
+													return out, errInvalidUTF8{}
+												}
+												key = strs.UnsafeString(kb)
+												val = strs.UnsafeString(vb)
+											} else if checkUTF8 {
+												var ok bool
+												key, ok = slab.allocUTF8String(kb)
+												if !ok {
+													return out, errInvalidUTF8{}
+												}
+												val, ok = slab.allocUTF8String(vb)
+												if !ok {
+													return out, errInvalidUTF8{}
+												}
+											} else {
+												key = slab.allocString(kb)
+												val = slab.allocString(vb)
+											}
+											m[key] = val
+											b = b[1+el:]
+											continue
+										}
+									}
+								}
+							}
 						}
 						var entryLen uint64
 						var en int
@@ -1971,6 +2617,152 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 					}
 					continue
 
+				case opMapStringInt64UTF8, opMapStringInt64NoUTF8:
+					mp := (*map[string]int64)(fp)
+					if opts.depth <= 0 {
+						if *mp == nil {
+							*mp = make(map[string]int64)
+						}
+						return out, errRecursionDepth
+					}
+					if wtyp != protowire.BytesType {
+						if *mp == nil {
+							*mp = make(map[string]int64)
+						}
+						goto handleUnknown
+					}
+					count := 1
+					if *mp == nil && f.wiretag < 0x80 {
+						count = countConsecutiveLenDelim(b, byte(f.wiretag))
+					}
+					if *mp == nil {
+						if count <= 8 {
+							*mp = make(map[string]int64)
+						} else {
+							*mp = make(map[string]int64, count)
+						}
+					}
+					m := *mp
+					checkUTF8 := f.op == opMapStringInt64UTF8
+					for k := 0; k < count; k++ {
+						if k > 0 {
+							b = b[1:]
+						}
+						var entryLen uint64
+						var en int
+						if len(b) >= 1 && b[0] < 0x80 {
+							entryLen = uint64(b[0])
+							en = 1
+						} else {
+							entryLen, en = protowire.ConsumeVarint(b)
+							if en < 0 {
+								return out, errDecode
+							}
+						}
+						if entryLen > uint64(len(b)-en) {
+							return out, errDecode
+						}
+						totalN := en + int(entryLen)
+						eb := b[en:totalN]
+						var key string
+						var val int64
+						for len(eb) > 0 {
+							etag := eb[0]
+							if etag == 0x0a {
+								eb = eb[1:]
+								var slen uint64
+								var sn int
+								if len(eb) >= 1 && eb[0] < 0x80 {
+									slen = uint64(eb[0])
+									sn = 1
+								} else {
+									slen, sn = protowire.ConsumeVarint(eb)
+									if sn < 0 {
+										return out, errDecode
+									}
+								}
+								if slen > uint64(len(eb)-sn) {
+									return out, errDecode
+								}
+								sb := eb[sn : sn+int(slen)]
+								if aliasStrings {
+									if checkUTF8 && !validUTF8Bytes(sb) {
+										return out, errInvalidUTF8{}
+									}
+									key = strs.UnsafeString(sb)
+								} else if checkUTF8 {
+									var ok bool
+									key, ok = slab.allocUTF8String(sb)
+									if !ok {
+										return out, errInvalidUTF8{}
+									}
+								} else {
+									key = slab.allocString(sb)
+								}
+								eb = eb[sn+int(slen):]
+								continue
+							}
+							if etag == 0x10 {
+								eb = eb[1:]
+								if len(eb) >= 1 && eb[0] < 0x80 {
+									val = int64(eb[0])
+									eb = eb[1:]
+								} else {
+									v, vn := protowire.ConsumeVarint(eb)
+									if vn < 0 {
+										return out, errDecode
+									}
+									val = int64(v)
+									eb = eb[vn:]
+								}
+								continue
+							}
+							enum, ewt, etn := protowire.ConsumeTag(eb)
+							if etn < 0 || enum > protowire.MaxValidNumber {
+								return out, errDecode
+							}
+							eb = eb[etn:]
+							switch {
+							case enum == genid.MapEntry_Key_field_number && ewt == protowire.BytesType:
+								sb, sn := protowire.ConsumeBytes(eb)
+								if sn < 0 {
+									return out, errDecode
+								}
+								if aliasStrings {
+									if checkUTF8 && !validUTF8Bytes(sb) {
+										return out, errInvalidUTF8{}
+									}
+									key = strs.UnsafeString(sb)
+								} else if checkUTF8 {
+									var ok bool
+									key, ok = slab.allocUTF8String(sb)
+									if !ok {
+										return out, errInvalidUTF8{}
+									}
+								} else {
+									key = slab.allocString(sb)
+								}
+								eb = eb[sn:]
+							case enum == genid.MapEntry_Value_field_number && ewt == protowire.VarintType:
+								v, vn := protowire.ConsumeVarint(eb)
+								if vn < 0 {
+									return out, errDecode
+								}
+								val = int64(v)
+								eb = eb[vn:]
+							default:
+								sn := protowire.ConsumeFieldValue(enum, ewt, eb)
+								if sn < 0 {
+									return out, errDecode
+								}
+								eb = eb[sn:]
+							}
+						}
+						m[key] = val
+						b = b[totalN:]
+					}
+					continue
+
 				case opDoublePackedSlice, opFixed64PackedSlice, opSfixed64PackedSlice:
 					sp := (*[]uint64)(fp)
 					if wtyp == protowire.BytesType {
@@ -1981,14 +2773,29 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 						cnt := len(vb) >> 3
 						if cnt > 0 {
 							oldLen := len(*sp)
-							*sp = slices.Grow(*sp, cnt)[:oldLen+cnt]
-							if isLittleEndian {
-								dst := unsafe.Slice((*byte)(unsafe.Pointer(&(*sp)[oldLen])), len(vb))
-								copy(dst, vb)
+							if oldLen == 0 && len(vb) >= 16 && isLittleEndian {
+								// makeslicecopy avoids redundant memclr; >= 16 B bypasses Go's tiny allocator
+								// so the backing noscan allocation is guaranteed >= 16-byte aligned.
+								buf := make([]byte, len(vb))
+								copy(buf, vb)
+								p0 := unsafe.Pointer(unsafe.SliceData(buf))
+								if uintptr(p0)&7 == 0 {
+									*sp = unsafe.Slice((*uint64)(p0), cnt)
+								} else {
+									*sp = slices.Grow(*sp, cnt)[:cnt]
+									dst := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(*sp))), len(vb))
+									copy(dst, vb)
+								}
 							} else {
-								s := (*sp)[oldLen:]
-								for j := 0; j < cnt; j++ {
-									s[j] = binary.LittleEndian.Uint64(vb[j*8:])
+								*sp = slices.Grow(*sp, cnt)[:oldLen+cnt]
+								if isLittleEndian {
+									dst := unsafe.Slice((*byte)(unsafe.Pointer(&(*sp)[oldLen])), len(vb))
+									copy(dst, vb)
+								} else {
+									s := (*sp)[oldLen:]
+									for j := 0; j < cnt; j++ {
+										s[j] = binary.LittleEndian.Uint64(vb[j*8:])
+									}
 								}
 							}
 						}
@@ -2015,14 +2822,27 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 						cnt := len(vb) >> 2
 						if cnt > 0 {
 							oldLen := len(*sp)
-							*sp = slices.Grow(*sp, cnt)[:oldLen+cnt]
-							if isLittleEndian {
-								dst := unsafe.Slice((*byte)(unsafe.Pointer(&(*sp)[oldLen])), len(vb))
-								copy(dst, vb)
+							if oldLen == 0 && len(vb) >= 16 && isLittleEndian {
+								buf := make([]byte, len(vb))
+								copy(buf, vb)
+								p0 := unsafe.Pointer(unsafe.SliceData(buf))
+								if uintptr(p0)&3 == 0 {
+									*sp = unsafe.Slice((*uint32)(p0), cnt)
+								} else {
+									*sp = slices.Grow(*sp, cnt)[:cnt]
+									dst := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(*sp))), len(vb))
+									copy(dst, vb)
+								}
 							} else {
-								s := (*sp)[oldLen:]
-								for j := 0; j < cnt; j++ {
-									s[j] = binary.LittleEndian.Uint32(vb[j*4:])
+								*sp = slices.Grow(*sp, cnt)[:oldLen+cnt]
+								if isLittleEndian {
+									dst := unsafe.Slice((*byte)(unsafe.Pointer(&(*sp)[oldLen])), len(vb))
+									copy(dst, vb)
+								} else {
+									s := (*sp)[oldLen:]
+									for j := 0; j < cnt; j++ {
+										s[j] = binary.LittleEndian.Uint32(vb[j*4:])
+									}
 								}
 							}
 						}
@@ -2046,35 +2866,21 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 						if vn < 0 {
 							return out, errDecode
 						}
-						cnt := 0
-						for _, c := range vb {
-							if c < 0x80 {
-								cnt++
+						if len(vb) > 0 {
+							if vb[len(vb)-1] >= 0x80 {
+								return out, errDecode
 							}
-						}
-						if cnt > 0 {
-							*sp = slices.Grow(*sp, cnt)
-						}
-						s := *sp
-						for len(vb) > 0 {
-							var v uint64
-							var n int
-							if vb[0] < 0x80 {
-								v = uint64(vb[0])
-								n = 1
-							} else if len(vb) >= 2 && vb[1] < 0x80 {
-								v = uint64(vb[0]&0x7f) | uint64(vb[1])<<7
-								n = 2
+							cnt := countPackedVarints(vb)
+							oldLen := len(*sp)
+							if oldLen == 0 {
+								*sp = make([]int64, cnt)
 							} else {
-								v, n = protowire.ConsumeVarint(vb)
-								if n < 0 {
-									return out, errDecode
-								}
+								*sp = slices.Grow(*sp, cnt)[:oldLen+cnt]
 							}
-							s = append(s, int64(v))
-							vb = vb[n:]
+							if !decodePackedInt64((*sp)[oldLen:], vb) {
+								return out, errDecode
+							}
 						}
-						*sp = s
 						b = b[vn:]
 						continue
 					}
@@ -2514,62 +3320,60 @@ func unmarshalLazyFastMessageSlice(b []byte, fp pointer, f *coderFieldInfo, opts
 	// Verify all bytes belong to these consecutive entries (no interleaved unknown/wrong-type tags).
 	sp := (*[]pointer)(pointerOfValue(reflect.New(f.ft.Elem())).p)
 	*sp = slices.Grow(*sp, count)
-	var slab stringSlab
-	slab.hint = len(b)
-	var slabPtr *stringSlab
-	if len(b) > 4096 {
-		slabPtr = &slab
+	var arena decodeArena
+	arena.str.hint = len(b)
+	if len(b) <= 4096 {
+		arena.aliasStrings = true
 	}
+	var slabEntry *structSlabEntry
+	if cmi.maxSlabBucket >= 0 {
+		slabEntry = arena.getStructSlab(cmi, count)
+	}
+	elemSize := cmi.elemSize
 	childOpts := opts
 	if childOpts.depth <= 0 {
 		return errRecursionDepth
 	}
 	childOpts.depth--
 
-	rem := count
-	for rem > 0 {
-		var batchBase pointer
-		batchN := 1
-		if rem > 1 && cmi.elemSize > 0 {
-			batchN = rem
-			if batchN > 32 {
-				batchN = 32
-			}
-			batchBase = pointerOfValue(reflect.MakeSlice(cmi.elemSliceType, batchN, batchN))
+	s := *sp
+	for k := 0; k < count; k++ {
+		if len(b) == 0 || b[0] != tagByte {
+			return errFallbackTwoPass
 		}
-		for k := 0; k < batchN; k++ {
-			if len(b) == 0 || b[0] != tagByte {
-				return errFallbackTwoPass
-			}
-			b = b[1:]
-			var slen uint64
-			var sn int
-			if len(b) >= 1 && b[0] < 0x80 {
-				slen = uint64(b[0])
-				sn = 1
-			} else {
-				slen, sn = protowire.ConsumeVarint(b)
-				if sn < 0 {
-					return errDecode
-				}
-			}
-			if slen > uint64(len(b)-sn) {
+		b = b[1:]
+		var slen uint64
+		var sn int
+		if len(b) >= 1 && b[0] < 0x80 {
+			slen = uint64(b[0])
+			sn = 1
+		} else {
+			slen, sn = protowire.ConsumeVarint(b)
+			if sn < 0 {
 				return errDecode
 			}
-			var child pointer
-			if batchN > 1 {
-				child = pointer{p: unsafe.Add(batchBase.p, uintptr(k)*cmi.elemSize)}
-			} else {
-				child = pointerOfValue(reflect.New(cmi.elemType))
-			}
-			if _, err := cmi.unmarshalPointerFast(b[sn:sn+int(slen)], child, 0, childOpts, slabPtr); err != nil {
-				return err
-			}
-			*sp = append(*sp, child)
-			b = b[sn+int(slen):]
-			rem--
 		}
+		if slen > uint64(len(b)-sn) {
+			return errDecode
+		}
+		var child pointer
+		if slabEntry != nil {
+			if slabEntry.idx < slabEntry.cap {
+				child = pointer{p: unsafe.Add(slabEntry.base, uintptr(slabEntry.idx)*elemSize)}
+				slabEntry.idx++
+			} else {
+				child = arena.refillStructSlab(slabEntry, cmi)
+			}
+		} else {
+			child = pointerOfValue(reflect.New(cmi.elemType))
+		}
+		if _, err := cmi.unmarshalPointerFast(b[sn:sn+int(slen)], child, 0, childOpts, &arena); err != nil {
+			return err
+		}
+		s = append(s, child)
+		b = b[sn+int(slen):]
 	}
+	*sp = s
 	if len(b) != 0 {
 		return errFallbackTwoPass
 	}

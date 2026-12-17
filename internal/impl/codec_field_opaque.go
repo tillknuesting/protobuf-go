@@ -73,13 +73,12 @@ func consumeOpaqueMessage(b []byte, p pointer, wtyp protowire.Type, f *coderFiel
 	if f.mi.canFastVM && opts.depth > 0 {
 		childOpts := opts
 		childOpts.depth--
-		var slabPtr *stringSlab
-		var slab stringSlab
-		if !opts.AliasBuffer() && !opts.AliasStringsAndBytes() {
-			slab.hint = len(v)
-			slabPtr = &slab
+		var arena decodeArena
+		arena.str.hint = len(v)
+		if opts.AliasBuffer() || opts.AliasStringsAndBytes() {
+			arena.aliasStrings = true
 		}
-		o, err = f.mi.unmarshalPointerFast(v, mp, 0, childOpts, slabPtr)
+		o, err = f.mi.unmarshalPointerFast(v, mp, 0, childOpts, &arena)
 	} else {
 		o, err = f.mi.unmarshalPointer(v, mp, 0, opts)
 	}
