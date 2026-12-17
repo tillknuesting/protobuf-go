@@ -428,8 +428,8 @@ func makeScalarCodec[T any](fd protoreflect.FieldDescriptor, fieldNum protowire.
 					return zero, 0, errDecode
 				}
 				var out []byte
-				if opts.AliasStringsAndBytes() {
-					out = sb
+				if opts.AliasStringsAndBytes() && len(sb) > 0 {
+					out = sb[:len(sb):len(sb)]
 				} else {
 					out = append(emptyBuf[:], sb...)
 				}
@@ -495,7 +495,7 @@ func makeScalarCodec[T any](fd protoreflect.FieldDescriptor, fieldNum protowire.
 					if n < 0 {
 						return zero, 0, errDecode
 					}
-					return any(int32(protowire.DecodeZigZag(u))).(T), n, nil
+					return any(int32(protowire.DecodeZigZag(u & math.MaxUint32))).(T), n, nil
 				},
 			}
 		case protoreflect.Sfixed32Kind:

@@ -1,26 +1,37 @@
 # Go support for Protocol Buffers
 
 > [!NOTE]
-> **Performance Fork (`tillknuesting/protobuf-go`)**: This fork optimizes the
+> **Performance Fork (`tillknuesting/protobuf-go`)** [![FastVM CI](https://github.com/tillknuesting/protobuf-go/actions/workflows/ci.yml/badge.svg)](https://github.com/tillknuesting/protobuf-go/actions/workflows/ci.yml)
+>
+> Drop-in replacement for `google.golang.org/protobuf` that optimizes the
 > table-driven runtime (`internal/impl`, `proto`) **without per-message code
 > generation** — adding zero-reflection typed map coders, a compact 32-byte
-> `fastField` opcode VM, single-pass pooled backward marshaling, noscan string
-> slab coalescing, consecutive repeated-field peek-ahead with batched struct
-> allocation, little-endian bulk-copy packed float/double slices, and SWAR
-> ASCII UTF-8 validation.
+> `fastField` opcode VM, single-pass pooled backward marshaling, bounded
+> per-call decode slabs (≤ 8 KiB, zero wire aliasing by default), consecutive
+> repeated-field peek-ahead, little-endian bulk-copy packed float/double slices,
+> SWAR packed `int64` varints, and fused SWAR ASCII UTF-8 validation.
+>
+> **Drop-in `go.mod` usage** (zero code changes, instant 1-line rollback):
+> ```go
+> replace google.golang.org/protobuf => github.com/tillknuesting/protobuf-go v1.37.0-rc.1.fast.1
+> ```
 >
 > - **Up to 6.3× faster Marshal** and **3.3× faster Unmarshal** vs `v1.36.12` on
 >   [`golang-protobuf-json`](https://github.com/tillknuesting/golang-protobuf-json)
 >   — **beating `vtprotobuf` codegen on 9 of 10 single-message workloads** while
->   cutting Unmarshal allocations **3×–6.7×** and preserving **100% Proto3 UTF-8
+>   cutting Unmarshal allocations **3×–8.6×** and preserving **100% Proto3 UTF-8
 >   + `Reset()` compliance**.
-> - **Beats `vtprotobuf` Marshal at every `N = 1..512`** (up to **2.81× faster**)
->   and **beats `vtprotobuf` Unmarshal starting at `N = 8`** (up to **1.63×
->   faster**) on Cortex-A72 (48 KiB L1i), using **30.4 KiB** constant `.text` vs
->   **5.1 MiB** for 512 generated types (**173× smaller**).
+> - **Beats `vtprotobuf` Marshal at every `N = 1..512`** (up to **2.96× faster**)
+>   and **beats `vtprotobuf` Unmarshal at every `N = 1..512`** (up to **1.70×
+>   faster**) on Cortex-A72 (48 KiB L1i), using **44.0 KiB** constant `.text` vs
+>   **5.1 MiB** for 512 generated types (**119× smaller**).
+> - **Production-hardened:** full-repo `-race`, `-d=checkptr`, `-tags=protoreflect`,
+>   `-tags=purego`, 10-architecture cross-compile (incl. 32-bit & big-endian),
+>   and **675,000+ differential fuzzing executions** with 0 failures.
 >
-> See **[OPTIMIZATIONS.md](./OPTIMIZATIONS.md)** for full architecture notes,
-> benchmark tables, and [`benchmarks/icache`](./benchmarks/icache) to reproduce.
+> See **[PRODUCTION.md](./PRODUCTION.md)** for deployment, memory/GC bounds,
+> security audit, and rollback details, and **[OPTIMIZATIONS.md](./OPTIMIZATIONS.md)**
+> for architecture notes and full benchmarks.
 
 [![Go Reference](https://pkg.go.dev/badge/google.golang.org/protobuf.svg)](https://pkg.go.dev/google.golang.org/protobuf)
 [![Build Status](https://travis-ci.org/protocolbuffers/protobuf-go.svg?branch=master)](https://travis-ci.org/protocolbuffers/protobuf-go)

@@ -1,0 +1,106 @@
+name: FastVM CI
+
+on:
+  push:
+    branches:
+      - master
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version: stable
+      - name: go version
+        run: go version
+      - name: go vet (modified packages)
+        run: go vet -composites=false -copylocks=false ./internal/impl ./internal/flags ./internal/strs ./internal/protolazy ./runtime/protoiface ./proto
+      - name: go test ./...
+        run: go test -count=1 ./...
+      - name: go test -tags=protoreflect ./...
+        run: go test -tags=protoreflect -count=1 ./...
+      - name: go test -tags=purego ./...
+        run: go test -tags=purego -count=1 ./...
+
+  safety:
+    name: Race & Checkptr
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version: stable
+      - name: go test -gcflags=all=-d=checkptr ./...
+        run: go test -gcflags=all=-d=checkptr -count=1 ./...
+      - name: go test -race ./...
+        run: go test -race -count=1 -timeout=20m ./...
+
+  cross-compile:
+    name: Cross-Compile (10 targets)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version: stable
+      - name: Build proto & internal/impl across architectures
+        run: |
+          for port in linux/amd64 linux/arm64 linux/386 linux/arm linux/s390x linux/ppc64 linux/riscv64 js/wasm darwin/arm64 windows/amd64; do
+            echo "Building $port..."
+            GOOS=${port%/*} GOARCH=${port#*/} go build ./proto ./internal/impl
+          done
+      - name: Compile tests for 32-bit and big-endian targets
+        run: |
+          for port in linux/386 linux/s390x linux/ppc64; do
+            echo "Compiling tests for $port..."
+            GOOS=${port%/*} GOARCH=${port#*/} go test -c -o /dev/null ./proto
+            GOOS=${port%/*} GOARCH=${port#*/} go test -c -o /dev/null ./internal/impl
+          done
+
+  fuzz-smoke:
+    name: Differential Fuzz Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version: stable
+      - name: Fuzz internal/impl (SWAR, FastVM vs Eager, Backward Marshal)
+        run: |
+          for fn in FuzzSWARUTF8 FuzzSWARPackedInt64 FuzzFastVMVsUpstreamEager FuzzFastBackwardScalars FuzzFastBackwardArticle FuzzFastBackwardMap; do
+            echo "=== $fn ==="
+            go test -fuzz=^${fn}$ -fuzztime=10s ./internal/impl
+          done
+      - name: Fuzz proto (Proto3 Open, Proto3 Opaque, Proto2 Open)
+        run: |
+          for fn in FuzzFastVMProto3Open FuzzFastVMProto3Opaque FuzzFastVMProto2Open; do
+            echo "=== $fn ==="
+            go test -fuzz=^${fn}$ -fuzztime=10s ./proto
+          done

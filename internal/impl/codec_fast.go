@@ -21,6 +21,7 @@ import (
 	"google.golang.org/protobuf/internal/protolazy"
 	"google.golang.org/protobuf/internal/strs"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	piface "google.golang.org/protobuf/runtime/protoiface"
 )
 
 type fastOp uint8
@@ -789,7 +790,12 @@ func (mi *MessageInfo) initFastTables() {
 	if mi.canFastBackward {
 		mi.methods.Flags |= flags.SupportMarshalOnePass
 	}
-	if mi.elemSize >= unsafe.Sizeof(MessageState{}) {
+	if mi.elemType != nil &&
+		mi.elemType.Kind() == reflect.Struct &&
+		mi.elemType.NumField() > 0 &&
+		mi.elemType.Field(0).Offset == 0 &&
+		mi.elemType.Field(0).Type == reflect.TypeFor[MessageState]() &&
+		mi.elemSize >= unsafe.Sizeof(MessageState{}) {
 		mi.methods.Flags |= flags.SupportUnmarshalReset
 	}
 
@@ -833,7 +839,7 @@ func (mi *MessageInfo) sizePointerFast(p pointer, opts marshalOptions) (size int
 			if !pres.PresentInCache(f.cf.presenceIndex, &presElem, &presWord) {
 				continue
 			}
-			if f.flags&fastFlagIsLazy != 0 && (pointer{p: fp}).AtomicGetPointer().IsNil() {
+			if f.flags&fastFlagIsLazy != 0 && lazy != nil && *lazy != nil && (pointer{p: fp}).AtomicGetPointer().IsNil() {
 				if lazyFields(opts) {
 					size += (*lazy).SizeField(uint32(f.cf.num))
 					continue
@@ -1082,7 +1088,7 @@ func (mi *MessageInfo) marshalOnePassInto(dst []byte, p pointer, opts marshalOpt
 		}
 	}
 	out := make([]byte, 0, totalSize)
-	opts.flags |= 1 << 1 // protoiface.MarshalUseCachedSize
+	opts.flags |= piface.MarshalUseCachedSize
 	return mi.marshalAppendPointer(out, p, opts)
 }
 
@@ -1148,7 +1154,7 @@ func (mi *MessageInfo) marshalOnePass(p pointer, opts marshalOptions) ([]byte, e
 		marshalBufPool.Put(bp)
 	}
 	out := make([]byte, 0, totalSize)
-	opts.flags |= 1 << 1 // protoiface.MarshalUseCachedSize
+	opts.flags |= piface.MarshalUseCachedSize
 	return mi.marshalAppendPointer(out, p, opts)
 }
 
@@ -1191,7 +1197,7 @@ func (mi *MessageInfo) marshalBackward(buf []byte, pos int, p pointer, opts mars
 			if !pres.PresentInCache(f.cf.presenceIndex, &presElem, &presWord) {
 				continue
 			}
-			if f.flags&fastFlagIsLazy != 0 && (pointer{p: fp}).AtomicGetPointer().IsNil() {
+			if f.flags&fastFlagIsLazy != 0 && lazy != nil && *lazy != nil && (pointer{p: fp}).AtomicGetPointer().IsNil() {
 				if lazyFields(opts) {
 					li := *lazy
 					start, end, found, _, multi := li.FindFieldInProto(uint32(f.cf.num))
@@ -1932,7 +1938,7 @@ func (mi *MessageInfo) marshalBackward(buf []byte, pos int, p pointer, opts mars
 				return 0, errSizeMismatch
 			}
 		default:
-			continue
+			return 0, errFallbackTwoPass
 		}
 		// Shared tag emission for all non-repeated singular/message fields.
 		wt := f.wiretag
@@ -2138,7 +2144,7 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 					case opBoolNoZero:
 						*(*bool)(fp) = v != 0
 					case opSint32NoZero:
-						*(*int32)(fp) = int32(protowire.DecodeZigZag(v))
+						*(*int32)(fp) = int32(protowire.DecodeZigZag(v & math.MaxUint32))
 					case opSint64NoZero:
 						*(*int64)(fp) = protowire.DecodeZigZag(v)
 					}
@@ -2188,10 +2194,12 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 						return out, errDecode
 					}
 					sb := b[sn : sn+int(slen)]
-					if alias {
-						*(*[]byte)(fp) = sb
+					// Match upstream consumeBytesNoZero: empty proto3 bytes decode as nil,
+					// and aliased slices use 3-index slicing so caller append() cannot overwrite b.
+					if alias && len(sb) > 0 {
+						*(*[]byte)(fp) = sb[:len(sb):len(sb)]
 					} else {
-						*(*[]byte)(fp) = append(emptyBuf[:], sb...)
+						*(*[]byte)(fp) = append(([]byte)(nil), sb...)
 					}
 					b = b[sn+int(slen):]
 					continue
@@ -2878,6 +2886,7 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 								*sp = slices.Grow(*sp, cnt)[:oldLen+cnt]
 							}
 							if !decodePackedInt64((*sp)[oldLen:], vb) {
+								*sp = (*sp)[:oldLen]
 								return out, errDecode
 							}
 						}
@@ -3135,6 +3144,9 @@ func (mi *MessageInfo) validateFast(b []byte, opts unmarshalOptions) (out unmars
 			if wtyp != protowire.BytesType {
 				return out, 0
 			}
+			if opts.depth <= 0 {
+				return out, ValidationInvalid
+			}
 			checkUTF8 := f.op == opMapStringStringUTF8
 			wt := f.wiretag
 			for {
@@ -3322,7 +3334,7 @@ func unmarshalLazyFastMessageSlice(b []byte, fp pointer, f *coderFieldInfo, opts
 	*sp = slices.Grow(*sp, count)
 	var arena decodeArena
 	arena.str.hint = len(b)
-	if len(b) <= 4096 {
+	if cap(b) <= 4096 {
 		arena.aliasStrings = true
 	}
 	var slabEntry *structSlabEntry
@@ -3483,6 +3495,9 @@ func (mi *MessageInfo) unmarshalLazyAliasStringField(b []byte, fp unsafe.Pointer
 				eb = eb[tn:]
 			}
 			fnum := protowire.Number(tag >> 3)
+			if fnum < protowire.MinValidNumber || fnum > protowire.MaxValidNumber {
+				return o, errDecode, true
+			}
 			fwtyp := protowire.Type(tag & 7)
 			if (fnum == 1 || fnum == 2) && fwtyp == protowire.BytesType {
 				var sl uint64
