@@ -11,7 +11,7 @@ Because this repository preserves the upstream module path (`module google.golan
 ### Enable (1 line in `go.mod`)
 
 ```go
-replace google.golang.org/protobuf => github.com/tillknuesting/protobuf-go v1.37.0-rc.1.fast.1
+replace google.golang.org/protobuf => github.com/tillknuesting/protobuf-go v1.37.0-rc.1.fast.2
 ```
 
 Then run:
@@ -75,7 +75,7 @@ Fields or messages that use legacy/rare features (`MessageSet`, extensions, oneo
 
 ## 5. Hardening Audit Findings Resolved
 
-Before tagging `v1.37.0-rc.1.fast.1`, a line-by-line audit of the entire diff against `upstream/master` plus differential fuzzing identified and fixed 9 edge-case issues:
+Before tagging `v1.37.0-rc.1.fast.1` / `v1.37.0-rc.1.fast.2`, a line-by-line audit of the entire diff against `upstream/master`, differential fuzzing, and real CNCF production schema benchmarks (`etcd`, `cilium`, `containerd`, `opentelemetry-go`) identified and resolved:
 
 1. **Over-32-bit `sint32` wire varints (`codec_fast.go`, `codec_map_fast.go`):** Caught by `FuzzFastBackwardScalars` — masked `v & math.MaxUint32` before `protowire.DecodeZigZag` to match upstream `codec_gen.go` so bit 32 never leaks into bit 31.
 2. **Empty proto3 `bytes` decoding (`codec_fast.go`):** Matched upstream `consumeBytesNoZero` so empty proto3 `bytes` decode to `nil` (not `emptyBuf[:]`).
@@ -86,12 +86,14 @@ Before tagging `v1.37.0-rc.1.fast.1`, a line-by-line audit of the entire diff ag
 7. **`SupportUnmarshalReset` struct layout guard (`codec_fast.go`):** Verified `Field(0).Offset == 0 && Field(0).Type == reflect.TypeFor[MessageState]()` before enabling fast reset.
 8. **Packed `int64` slice error rollback (`codec_fast.go`):** Rolled back `*sp = (*sp)[:oldLen]` if `decodePackedInt64` fails on malformed varints.
 9. **Lazy pointer nil guard & fail-closed backward default (`codec_fast.go`):** Guarded `lazy != nil && *lazy != nil` before dereference, replaced magic flag literal with `piface.MarshalUseCachedSize`, and made `marshalBackward`'s `default:` return `errFallbackTwoPass`.
+10. **Zero-alloc `opFallback` / `oneof` backward marshaling & `opUint64PackedSlice` (`v1.37.0-rc.1.fast.2`, `codec_fast.go`):** Eliminated double-marshal fallbacks when a parent message contains a `oneof` or fallback child (`cilium` `flow.Flow` Marshal improved `0.84× → 1.79×`; `containerd` `ListContainers` Marshal `2.83× → 4.61×`; OTLP Traces/Logs Marshal `1.46× → 2.47×`).
+11. **Tail-aware & progressive `decodeArena` slab sizing (`v1.37.0-rc.1.fast.2`, `codec_fast.go`):** Passed remaining element count `count - k` to `refillStructSlab`, progressed slice slabs `16 → 32 → 64`, and tightened small-payload thresholds (`cilium` `flow.Flow` Unmarshal improved `1.02× → 1.40×` with `B/op` `4.98 K → 2.94 K`; OTLP `otlpmetrichttp` flipped `0.89× → 1.11×` with `-10.9 KiB B/op`).
 
 ---
 
 ## 6. Verification Matrix
 
-All checks below run automatically in [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) and passed prior to releasing `v1.37.0-rc.1.fast.1`:
+All checks below run automatically in [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) and passed prior to releasing `v1.37.0-rc.1.fast.2`:
 
 | Verification Check | Result |
 |---|---|
@@ -103,7 +105,8 @@ All checks below run automatically in [`.github/workflows/ci.yml`](./.github/wor
 | `go test -race ./...` (full repo including `internal/race_test/lazy`) | **PASS** |
 | 10-target cross-compile (`linux/{amd64,arm64,386,arm,s390x,ppc64,riscv64}`, `js/wasm`, `darwin/arm64`, `windows/amd64`) | **10 / 10 PASS** |
 | Cross-engine gRPC interop (`tillknuesting/grpc-protobuf-perf-demo`, `bufconn` & `tcp`, `-race`) | **PASS** |
-| Differential fuzzing (9 targets: `FuzzSWARUTF8`, `FuzzSWARPackedInt64`, `FuzzFastVMVsUpstreamEager`, `FuzzFastBackward{Scalars,Article,Map}`, `FuzzFastVM{Proto3Open,Proto3Opaque,Proto2Open}`) | **675,029 execs · 0 failures** |
+| CNCF real-schema & built-in suites (`etcd`, `cilium`, `containerd`, `opentelemetry-go`) | **12 / 12 wire wins (1.30×–4.61×)** |
+| Differential fuzzing (10 targets: `FuzzSWARUTF8`, `FuzzSWARPackedInt64`, `FuzzFastVMVsUpstreamEager`, `FuzzFastBackward{Scalars,Article,Map,AllTypesAndOneofs}`, `FuzzFastVM{Proto3Open,Proto3Opaque,Proto2Open}`) | **1,060,960 execs · 0 failures** |
 
 ---
 

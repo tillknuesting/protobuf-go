@@ -56,6 +56,7 @@ const (
 	opDoublePackedSlice
 	opFloatPackedSlice
 	opInt64PackedSlice
+	opUint64PackedSlice
 	opFixed64PackedSlice
 	opSfixed64PackedSlice
 	opFixed32PackedSlice
@@ -156,7 +157,7 @@ func (s *stringSlab) allocUTF8StringSlow(sb []byte) (string, bool) {
 		s.off = off + n
 		return unsafe.String(&s.buf[off], n), true
 	}
-	if n > 512 {
+	if n > 512 || s.hint < 256 {
 		if !validUTF8Bytes(sb) {
 			return "", false
 		}
@@ -169,9 +170,17 @@ func (s *stringSlab) allocUTF8StringSlow(sb []byte) (string, bool) {
 		}
 		return string(sb), true
 	}
-	maxCap := 2048 << s.chunks // 2 KiB -> 4 KiB -> 8 KiB
-	if s.chunks < 2 {
-		s.chunks++
+	var maxCap int
+	if s.hint < 16384 {
+		maxCap = 1024 << s.chunks // 1 KiB -> 2 KiB -> 4 KiB -> 8 KiB
+		if s.chunks < 3 {
+			s.chunks++
+		}
+	} else {
+		maxCap = 2048 << s.chunks // 2 KiB -> 4 KiB -> 8 KiB
+		if s.chunks < 2 {
+			s.chunks++
+		}
 	}
 	capSz := s.hint
 	if capSz > maxCap {
@@ -206,16 +215,24 @@ func (s *stringSlab) allocStringSlow(sb []byte) string {
 	if n == 0 {
 		return ""
 	}
-	if n > 512 {
+	if n > 512 || s.hint < 256 {
 		return string(sb)
 	}
 	if s.buf == nil && s.hint > 1024 && !s.seen {
 		s.seen = true
 		return string(sb)
 	}
-	maxCap := 2048 << s.chunks
-	if s.chunks < 2 {
-		s.chunks++
+	var maxCap int
+	if s.hint < 16384 {
+		maxCap = 1024 << s.chunks
+		if s.chunks < 3 {
+			s.chunks++
+		}
+	} else {
+		maxCap = 2048 << s.chunks
+		if s.chunks < 2 {
+			s.chunks++
+		}
 	}
 	capSz := s.hint
 	if capSz > maxCap {
@@ -262,15 +279,17 @@ type decodeArena struct {
 	ptrBuf       []pointer
 	ptrOff       int
 	ptrSeen      bool
+	ptrBucket    uint8
 	strBuf       []string
 	strOff       int
 	strSeen      bool
+	strBucket    uint8
 	nStruct      int
 	structs      [8]structSlabEntry
 }
 
 func (a *decodeArena) allocStruct(cmi *MessageInfo) pointer {
-	if a == nil || cmi.maxSlabBucket < 0 {
+	if a == nil || cmi.maxSlabBucket < 0 || a.str.hint < 512 || (a.str.hint < 1024 && cmi.elemSize > 96) {
 		return pointerOfValue(reflect.New(cmi.elemType))
 	}
 	for i := 0; i < a.nStruct; i++ {
@@ -281,7 +300,7 @@ func (a *decodeArena) allocStruct(cmi *MessageInfo) pointer {
 				e.idx++
 				return pointer{p: p}
 			}
-			return a.refillStructSlab(e, cmi)
+			return a.refillStructSlab(e, cmi, 0)
 		}
 	}
 	return a.firstStructAlloc(cmi)
@@ -291,7 +310,7 @@ func (a *decodeArena) allocStruct(cmi *MessageInfo) pointer {
 func (a *decodeArena) firstStructAlloc(cmi *MessageInfo) pointer {
 	if a.nStruct < len(a.structs) {
 		initBucket := int8(0)
-		if a.str.hint >= 4096 && cmi.maxSlabBucket >= 1 {
+		if a.str.hint >= 16384 && cmi.maxSlabBucket >= 1 {
 			initBucket = 1 // 8 -> 16 -> 32 for large messages
 		}
 		a.structs[a.nStruct] = structSlabEntry{
@@ -304,17 +323,27 @@ func (a *decodeArena) firstStructAlloc(cmi *MessageInfo) pointer {
 }
 
 //go:noinline
-func (a *decodeArena) refillStructSlab(e *structSlabEntry, cmi *MessageInfo) pointer {
+func (a *decodeArena) refillStructSlab(e *structSlabEntry, cmi *MessageInfo, rem int) pointer {
+	// Avoid over-allocating a large tail slab when only 1-2 structs remain in a repeated slice.
+	if rem == 1 || (rem > 0 && rem <= 2 && cmi.elemSize >= 128) {
+		return pointerOfValue(reflect.New(cmi.elemType))
+	}
 	b := e.bucket
 	if b > cmi.maxSlabBucket {
 		b = cmi.maxSlabBucket
+	}
+	if rem > 0 && rem < (4<<b) {
+		b = 0
+		for b < cmi.maxSlabBucket && (4<<b) < rem {
+			b++
+		}
 	}
 	n := 4 << b
 	base := pointerOfValue(reflect.New(cmi.slabArrayType(int(b)))).p
 	e.base = base
 	e.idx = 1
 	e.cap = n
-	if e.bucket < cmi.maxSlabBucket {
+	if (rem == 0 || rem >= n) && e.bucket < cmi.maxSlabBucket {
 		e.bucket++
 	}
 	return pointer{p: base}
@@ -325,6 +354,9 @@ func (a *decodeArena) refillStructSlab(e *structSlabEntry, cmi *MessageInfo) poi
 // Returns nil on the very first 1-element occurrence (recording cmi for subsequent calls)
 // or if the inline table is full.
 func (a *decodeArena) getStructSlab(cmi *MessageInfo, count int) *structSlabEntry {
+	if (a.str.hint < 512 && count <= 2) || (count == 2 && cmi.elemSize > 96 && a.str.hint < 4096) {
+		return nil
+	}
 	var target int8
 	if count >= 4 {
 		for b := int8(1); b <= cmi.maxSlabBucket; b++ {
@@ -349,7 +381,7 @@ func (a *decodeArena) getStructSlab(cmi *MessageInfo, count int) *structSlabEntr
 	a.nStruct++
 	if count <= 1 {
 		initBucket := int8(0)
-		if a.str.hint >= 4096 && cmi.maxSlabBucket >= 1 {
+		if a.str.hint >= 16384 && cmi.maxSlabBucket >= 1 {
 			initBucket = 1
 		}
 		a.structs[idx] = structSlabEntry{mi: cmi, bucket: initBucket}
@@ -360,7 +392,7 @@ func (a *decodeArena) getStructSlab(cmi *MessageInfo, count int) *structSlabEntr
 }
 
 func (a *decodeArena) allocPtrSlice(n int) []pointer {
-	if a == nil || n > 16 {
+	if a == nil || n > 16 || a.str.hint < 512 {
 		return make([]pointer, 0, n)
 	}
 	if !a.ptrSeen {
@@ -368,7 +400,14 @@ func (a *decodeArena) allocPtrSlice(n int) []pointer {
 		return make([]pointer, 0, n)
 	}
 	if len(a.ptrBuf)-a.ptrOff < n {
-		a.ptrBuf = make([]pointer, 64) // 512 B bounded slab
+		sz := 64
+		if a.str.hint < 8192 {
+			sz = 16 << a.ptrBucket // 16 -> 32 -> 64 (128 B -> 256 B -> 512 B)
+			if a.ptrBucket < 2 {
+				a.ptrBucket++
+			}
+		}
+		a.ptrBuf = make([]pointer, sz)
 		a.ptrOff = 0
 	}
 	off := a.ptrOff
@@ -377,7 +416,7 @@ func (a *decodeArena) allocPtrSlice(n int) []pointer {
 }
 
 func (a *decodeArena) allocStrSlice(n int) []string {
-	if a == nil || n > 16 {
+	if a == nil || n > 16 || a.str.hint < 512 {
 		return make([]string, 0, n)
 	}
 	if !a.strSeen {
@@ -385,7 +424,14 @@ func (a *decodeArena) allocStrSlice(n int) []string {
 		return make([]string, 0, n)
 	}
 	if len(a.strBuf)-a.strOff < n {
-		a.strBuf = make([]string, 64) // 1 KiB bounded slab
+		sz := 64
+		if a.str.hint < 8192 {
+			sz = 16 << a.strBucket // 16 -> 32 -> 64 (256 B -> 512 B -> 1 KiB)
+			if a.strBucket < 2 {
+				a.strBucket++
+			}
+		}
+		a.strBuf = make([]string, sz)
 		a.strOff = 0
 	}
 	off := a.strOff
@@ -619,6 +665,10 @@ func classifyFastOp(fd protoreflect.FieldDescriptor, ft reflect.Type, childMI *M
 			if fd.IsPacked() && et.Kind() == reflect.Int64 {
 				return opInt64PackedSlice
 			}
+		case protoreflect.Uint64Kind:
+			if fd.IsPacked() && et.Kind() == reflect.Uint64 {
+				return opUint64PackedSlice
+			}
 		case protoreflect.Fixed64Kind:
 			if fd.IsPacked() && et.Kind() == reflect.Uint64 {
 				return opFixed64PackedSlice
@@ -733,7 +783,6 @@ func (mi *MessageInfo) initFastTables() {
 	fields := mi.Desc.Fields()
 	n := len(mi.orderedCoderFields)
 	mi.fastFields = make([]fastField, n)
-	allFast := !mi.extensionOffset.IsValid()
 	strFieldScore := 0
 	hasChildMsgs := false
 	for i, cf := range mi.orderedCoderFields {
@@ -744,9 +793,6 @@ func (mi *MessageInfo) initFastTables() {
 		}
 		if cf.funcs.marshal == nil || cf.funcs.size == nil || cf.funcs.unmarshal == nil {
 			op = opFallback
-		}
-		if op == opFallback {
-			allFast = false
 		}
 		switch op {
 		case opStringNoZeroUTF8, opStringNoZero:
@@ -781,7 +827,7 @@ func (mi *MessageInfo) initFastTables() {
 		}
 	}
 	mi.canFastVM = !hasPresOrLazy
-	mi.canFastBackward = allFast && mi.sizecacheOffset.IsValid()
+	mi.canFastBackward = !mi.extensionOffset.IsValid() && mi.sizecacheOffset.IsValid()
 	mi.hasMultiStrings = strFieldScore >= 2
 	mi.hasChildMessages = hasChildMsgs
 	if !mi.needsInitCheck {
@@ -985,7 +1031,7 @@ func (mi *MessageInfo) sizePointerFast(p pointer, opts marshalOptions) (size int
 				nb := len(s) * 4
 				size += int(f.tagsize) + sizeVarintFast(uint64(nb)) + nb
 			}
-		case opInt64PackedSlice:
+		case opInt64PackedSlice, opUint64PackedSlice:
 			s := *(*[]int64)(fp)
 			if len(s) > 0 {
 				nb := 0
@@ -1000,7 +1046,7 @@ func (mi *MessageInfo) sizePointerFast(p pointer, opts marshalOptions) (size int
 				continue
 			}
 			fptr := pointer{p: fp}
-			if f.flags&fastFlagIsPointer != 0 && fptr.Elem().IsNil() {
+			if f.flags&fastFlagIsPointer != 0 && f.flags&fastFlagIsLazy == 0 && fptr.Elem().IsNil() {
 				continue
 			}
 			size += cf.funcs.size(fptr, cf, opts)
@@ -1416,7 +1462,25 @@ func (mi *MessageInfo) marshalBackward(buf []byte, pos int, p pointer, opts mars
 					return 0, err
 				}
 			} else {
-				return 0, errFallbackTwoPass
+				cs := cmi.sizePointer(pointer{p: cp}, opts)
+				if cs > 0 {
+					if pos < cs {
+						return 0, errSizeMismatch
+					}
+					pos -= cs
+					mopts := opts
+					mopts.flags |= piface.MarshalUseCachedSize
+					res, merr := cmi.marshalAppendPointer(buf[pos:pos:pos+cs], pointer{p: cp}, mopts)
+					if merr != nil {
+						return 0, merr
+					}
+					if len(res) != cs {
+						return 0, errFallbackTwoPass
+					}
+					if unsafe.SliceData(res) != &buf[pos] {
+						copy(buf[pos:pos+cs], res)
+					}
+				}
 			}
 			ml := end - pos
 			if ml < 0x80 {
@@ -1453,16 +1517,36 @@ func (mi *MessageInfo) marshalBackward(buf []byte, pos int, p pointer, opts mars
 			}
 			cmi := f.mi
 			cmi.init()
-			if !cmi.canFastBackward {
-				return 0, errFallbackTwoPass
-			}
+			childFast := cmi.canFastBackward
 			wt := f.wiretag
 			for j := len(s) - 1; j >= 0; j-- {
 				end := pos
 				if !s[j].IsNil() {
-					pos, err = cmi.marshalBackward(buf, pos, s[j], opts)
-					if err != nil {
-						return 0, err
+					if childFast {
+						pos, err = cmi.marshalBackward(buf, pos, s[j], opts)
+						if err != nil {
+							return 0, err
+						}
+					} else {
+						cs := cmi.sizePointer(s[j], opts)
+						if cs > 0 {
+							if pos < cs {
+								return 0, errSizeMismatch
+							}
+							pos -= cs
+							mopts := opts
+							mopts.flags |= piface.MarshalUseCachedSize
+							res, merr := cmi.marshalAppendPointer(buf[pos:pos:pos+cs], s[j], mopts)
+							if merr != nil {
+								return 0, merr
+							}
+							if len(res) != cs {
+								return 0, errFallbackTwoPass
+							}
+							if unsafe.SliceData(res) != &buf[pos] {
+								copy(buf[pos:pos+cs], res)
+							}
+						}
 					}
 				}
 				ml := end - pos
@@ -1906,7 +1990,7 @@ func (mi *MessageInfo) marshalBackward(buf []byte, pos int, p pointer, opts mars
 			} else if pos = putVarintBackwardSlow(buf, pos, uint64(nb)); pos < 0 {
 				return 0, errSizeMismatch
 			}
-		case opInt64PackedSlice:
+		case opInt64PackedSlice, opUint64PackedSlice:
 			s := *(*[]int64)(fp)
 			if len(s) == 0 {
 				continue
@@ -1937,6 +2021,36 @@ func (mi *MessageInfo) marshalBackward(buf []byte, pos int, p pointer, opts mars
 			} else if pos = putVarintBackwardSlow(buf, pos, uint64(nb)); pos < 0 {
 				return 0, errSizeMismatch
 			}
+		case opFallback:
+			cf := f.cf
+			if cf.funcs.marshal == nil || cf.funcs.size == nil {
+				continue
+			}
+			fptr := pointer{p: fp}
+			if f.flags&fastFlagIsPointer != 0 && f.flags&fastFlagIsLazy == 0 && fptr.Elem().IsNil() {
+				continue
+			}
+			sz := cf.funcs.size(fptr, cf, opts)
+			if sz == 0 {
+				continue
+			}
+			if pos < sz {
+				return 0, errSizeMismatch
+			}
+			pos -= sz
+			mopts := opts
+			mopts.flags |= piface.MarshalUseCachedSize
+			res, merr := cf.funcs.marshal(buf[pos:pos:pos+sz], fptr, cf, mopts)
+			if merr != nil {
+				return 0, merr
+			}
+			if len(res) != sz {
+				return 0, errFallbackTwoPass
+			}
+			if unsafe.SliceData(res) != &buf[pos] {
+				copy(buf[pos:pos+sz], res)
+			}
+			continue
 		default:
 			return 0, errFallbackTwoPass
 		}
@@ -2314,7 +2428,7 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 								child = pointer{p: unsafe.Add(slabEntry.base, uintptr(slabEntry.idx)*elemSize)}
 								slabEntry.idx++
 							} else {
-								child = arena.refillStructSlab(slabEntry, cmi)
+								child = arena.refillStructSlab(slabEntry, cmi, count-k)
 							}
 						} else {
 							child = pointerOfValue(reflect.New(cmi.elemType))
@@ -2867,7 +2981,7 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 					b = b[4:]
 					continue
 
-				case opInt64PackedSlice:
+				case opInt64PackedSlice, opUint64PackedSlice:
 					sp := (*[]int64)(fp)
 					if wtyp == protowire.BytesType {
 						vb, vn := protowire.ConsumeBytes(b)
@@ -3275,7 +3389,7 @@ func (mi *MessageInfo) validateFast(b []byte, opts unmarshalOptions) (out unmars
 				return out, ValidationInvalid
 			}
 			b = b[slen:]
-		case opInt64PackedSlice:
+		case opInt64PackedSlice, opUint64PackedSlice:
 			if wtyp != protowire.BytesType {
 				return out, 0
 			}
@@ -3374,7 +3488,7 @@ func unmarshalLazyFastMessageSlice(b []byte, fp pointer, f *coderFieldInfo, opts
 				child = pointer{p: unsafe.Add(slabEntry.base, uintptr(slabEntry.idx)*elemSize)}
 				slabEntry.idx++
 			} else {
-				child = arena.refillStructSlab(slabEntry, cmi)
+				child = arena.refillStructSlab(slabEntry, cmi, count-k)
 			}
 		} else {
 			child = pointerOfValue(reflect.New(cmi.elemType))

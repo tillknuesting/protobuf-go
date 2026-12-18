@@ -13,7 +13,7 @@
 >
 > **Drop-in `go.mod` usage** (zero code changes, instant 1-line rollback):
 > ```go
-> replace google.golang.org/protobuf => github.com/tillknuesting/protobuf-go v1.37.0-rc.1.fast.1
+> replace google.golang.org/protobuf => github.com/tillknuesting/protobuf-go v1.37.0-rc.1.fast.2
 > ```
 >
 > - **Up to 6.3× faster Marshal** and **3.3× faster Unmarshal** vs `v1.36.12` on
@@ -27,7 +27,7 @@
 >   **5.1 MiB** for 512 generated types (**119× smaller**).
 > - **Production-hardened:** full-repo `-race`, `-d=checkptr`, `-tags=protoreflect`,
 >   `-tags=purego`, 10-architecture cross-compile (incl. 32-bit & big-endian),
->   and **675,000+ differential fuzzing executions** with 0 failures.
+>   and **1,060,000+ differential fuzzing executions** with 0 failures.
 >
 > See **[PRODUCTION.md](./PRODUCTION.md)** for deployment, memory/GC bounds,
 > security audit, and rollback details, and **[OPTIMIZATIONS.md](./OPTIMIZATIONS.md)**

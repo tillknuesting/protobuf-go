@@ -92,9 +92,9 @@ jobs:
       - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
         with:
           go-version: stable
-      - name: Fuzz internal/impl (SWAR, FastVM vs Eager, Backward Marshal)
+      - name: Fuzz internal/impl (SWAR, FastVM vs Eager, Backward Marshal & Oneofs)
         run: |
-          for fn in FuzzSWARUTF8 FuzzSWARPackedInt64 FuzzFastVMVsUpstreamEager FuzzFastBackwardScalars FuzzFastBackwardArticle FuzzFastBackwardMap; do
+          for fn in FuzzSWARUTF8 FuzzSWARPackedInt64 FuzzFastVMVsUpstreamEager FuzzFastBackwardScalars FuzzFastBackwardArticle FuzzFastBackwardMap FuzzFastBackwardAllTypesAndOneofs; do
             echo "=== $fn ==="
             go test -fuzz=^${fn}$ -fuzztime=10s ./internal/impl
           done

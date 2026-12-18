@@ -108,8 +108,8 @@ func FuzzFastBackwardMap(f *testing.F) {
 	seed, _ := proto.Marshal(&newspb.KeyValueAttachment{
 		Name: "headers",
 		Data: map[string]string{
-			"":                     "",
-			"short":                "val",
+			"":                       "",
+			"short":                  "val",
 			strings.Repeat("k", 200): strings.Repeat("v", 200),
 		},
 	})
@@ -120,6 +120,40 @@ func FuzzFastBackwardMap(f *testing.F) {
 		impl.DiffFastBackward(
 			t,
 			func() any { return &newspb.KeyValueAttachment{} },
+			func(a, b any) bool { return proto.Equal(a.(proto.Message), b.(proto.Message)) },
+			data,
+		)
+	})
+}
+
+func FuzzFastBackwardAllTypesAndOneofs(f *testing.F) {
+	seed, _ := proto.Marshal(&test3pb.TestAllTypes{
+		SingularInt64:   -123456789,
+		SingularUint64:  1<<63 + 7,
+		SingularString:  "hello-world",
+		SingularBytes:   []byte{1, 2, 3},
+		RepeatedUint64:  []uint64{0, 1, 127, 128, 1 << 40, math.MaxUint64},
+		RepeatedInt64:   []int64{0, -1, 1, 100000},
+		RepeatedDouble:  []float64{1.5, math.Copysign(0, -1), 2.5},
+		RepeatedString:  []string{"a", "b", "c"},
+		MapInt32Int32:   map[int32]int32{1: -2, 0: 5},
+		MapStringString: map[string]string{"k": "v", "": "empty"},
+		OneofField: &test3pb.TestAllTypes_OneofNestedMessage{
+			OneofNestedMessage: &test3pb.TestAllTypes_NestedMessage{A: 99},
+		},
+		SingularNestedMessage: &test3pb.TestAllTypes_NestedMessage{A: 7},
+		RepeatedNestedMessage: []*test3pb.TestAllTypes_NestedMessage{{A: 1}, {A: 2}},
+	})
+	seed2, _ := proto.Marshal(&test3pb.TestAllTypes{
+		OneofField: &test3pb.TestAllTypes_OneofString{OneofString: "oneof-str"},
+	})
+	f.Add(seed)
+	f.Add(seed2)
+	f.Add([]byte{})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		impl.DiffFastBackward(
+			t,
+			func() any { return &test3pb.TestAllTypes{} },
 			func(a, b any) bool { return proto.Equal(a.(proto.Message), b.(proto.Message)) },
 			data,
 		)
