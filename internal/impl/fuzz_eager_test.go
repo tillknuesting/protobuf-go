@@ -149,6 +149,7 @@ func FuzzFastBackwardAllTypesAndOneofs(f *testing.F) {
 	})
 	f.Add(seed)
 	f.Add(seed2)
+	f.Add([]byte{0xca, 0x02, 0x08, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0xa0, 0x7f}) // packed float32 signaling NaN must match upstream bit-for-bit
 	f.Add([]byte{})
 	f.Fuzz(func(t *testing.T, data []byte) {
 		impl.DiffFastBackward(

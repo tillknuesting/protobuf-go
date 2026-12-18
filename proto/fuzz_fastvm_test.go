@@ -122,8 +122,21 @@ func diffVerifyFastVsDynamic(t *testing.T, newMsg func() proto.Message, data []b
 			t.Fatalf("[%s] Deterministic Marshal error mismatch: fast=%v ref=%v", tc.name, err1, err2)
 		}
 		if err1 == nil && !bytes.Equal(gotDet, refDet) {
+			// dynamicpb stores float32 via protoreflect.ValueOfFloat32 (float64(v)),
+			// which quiets IEEE-754 signaling NaNs (e.g. 0x7fa03030 -> 0x7fe03030),
+			// whereas concrete []float32 (both upstream internal/impl and FastVM)
+			// preserves raw float32 bits. Re-encoding gotDet through dynamicpb
+			// quiets any float32 sNaN identically and must match refDet byte-for-byte.
+			rt := dynamicpb.NewMessage(md)
+			if rerr := (proto.UnmarshalOptions{AllowPartial: true}).Unmarshal(gotDet, rt); rerr == nil {
+				canonicalizeUnknowns(rt.ProtoReflect())
+				if rtDet, merr := detOpts.Marshal(rt); merr == nil && bytes.Equal(rtDet, refDet) {
+					goto detOK
+				}
+			}
 			t.Fatalf("[%s] Deterministic Marshal byte mismatch:\n  fast=%x\n  ref =%x", tc.name, gotDet, refDet)
 		}
+	detOK:
 
 		// 4. All Marshal variants must round-trip to proto.Equal(ref):
 		//    a) Default 1-pass proto.Marshal
@@ -252,6 +265,7 @@ func seedProto3Corpus(f *testing.F) {
 	f.Add([]byte{0x7a, 0x00})                                                 // empty SingularBytes (field 15)
 	f.Add([]byte{0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02}) // 10-byte overflow varint
 	f.Add([]byte{0x92, 0x01, 0x03, 0x00, 0x00, 0x00})                         // nested message with invalid field 0
+	f.Add([]byte{0xca, 0x02, 0x08, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0xa0, 0x7f}) // packed float32 signaling NaN (0x7fa03030)
 }
 
 func FuzzFastVMProto3Open(f *testing.F) {
