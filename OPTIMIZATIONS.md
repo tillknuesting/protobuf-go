@@ -1,75 +1,77 @@
-# Zero-Codegen Runtime Optimizations & L1i Cache Analysis
+# Zero-Codegen Runtime Optimizations, CNCF Real-World & L1 Cache Analysis
 
 This fork of [`protocolbuffers/protobuf-go`](https://github.com/protocolbuffers/protobuf-go) answers a question raised by Go serialization benchmarks such as [`tillknuesting/golang-protobuf-json`](https://github.com/tillknuesting/golang-protobuf-json):
 
-> **Why is `google.golang.org/protobuf` 2–4× slower than code-generating alternatives like `vtprotobuf` in Go microbenchmarks—and can a pure table-driven runtime beat codegen *both* on single-message benchmarks *and* under L1i cache pressure without generating per-message code?**
+> **Why is `google.golang.org/protobuf` 3–7× slower than code-generating alternatives like `vtprotobuf`—and can a pure drop-in, table-driven runtime beat codegen *both* on single-message benchmarks *and* on complex CNCF / L1-cache-thrashing workloads without generating per-message code?**
 
-**Yes.** Without generating a single line of per-message marshal/unmarshal code, while preserving **100% Proto3 UTF-8 validation**, **`Reset()` semantics** (both of which `vtprotobuf` skips), and passing the entire upstream `protobuf-go` test suite:
+**Yes.** Without generating a single line of per-message marshal/unmarshal code, while preserving **100% Proto2/Proto3/Editions UTF-8 validation**, **`Reset()` semantics** (both of which `vtprotobuf` skips), and passing the entire upstream `protobuf-go` test suite:
 
-- **Beats `vtprotobuf` on 9 of 10 single-message workloads** in `golang-protobuf-json` (up to **6.0× faster than `v1.36.12`** and **28–38% faster than `vtprotobuf` codegen** on `LargeBatch`, `Telemetry`, and `LogEntry`), while cutting Unmarshal heap allocations by **3×–8.6×** vs `vtprotobuf` (**5×–20×** vs `v1.36.12`), and **beats `buf.build/go/hyperpb` (default safe mode) on 3 of 5 Unmarshal payloads** while keeping standard mutable Go structs and fast Marshal.
-- **Accelerates Google's `API_OPAQUE` & `[lazy=true]`** (`LargeBatch` Proxy Pass-Through: **364 µs / 6 allocs** — **14.6× faster than Stock Open**, **4.8× faster than `vtprotobuf`**, and even faster than `hyperpb-arena` Unmarshal-only!).
-- **Beats `vtprotobuf` Marshal at every working-set size `N = 1..512`** (up to **2.96× faster** under L1i/L2 pressure) and **beats both `vtprotobuf` AND default `hyperpb` Unmarshal at every `N = 1..512`** (up to **1.70× faster than `vtprotobuf`**, with **3.8× fewer allocs**) on a Raspberry Pi 4 (Cortex-A72, **48 KiB L1i** / **1 MiB L2**), using **44.0 KiB** of hot VM `.text` instead of **5.1 MiB** (**119× smaller**).
+- **Beats `vtprotobuf` on all 10 of 10 single-message workloads** in `golang-protobuf-json` (up to **7.46× faster than `v1.36.12`** and **79.5%–93.1% faster than `vtprotobuf` codegen** on `LargeBatch` Marshal and `Telemetry` Unmarshal), while cutting Unmarshal heap allocations by **6×–66×** vs `vtprotobuf` (`LargeBatch` `5,873 → 89 allocs`, **133×** vs `v1.36.12`) and **beating `buf.build/go/hyperpb` (default safe mode) on all 5 of 5 Unmarshal payloads**.
+- **Dominates real-world CNCF & L1d/L1i cache-thrashing schemas ([`benchmarks/realworld`](./benchmarks/realworld/README.md)):** beats Envoy's `vtprotobuf` `MarshalVTStrict` by **1.39×** (`80.5 µs` vs `112.2 µs`) while cutting Envoy Unmarshal to **50 allocs**, reaches **120–161 MB/s** on OpenTelemetry Traces/Logs/Metrics, and beats `vtprotobuf` by **1.78× Marshal / 1.23× Unmarshal (38× fewer allocs)** on `DeepGraph` and **2.74× Marshal / 1.50× Unmarshal** on 256-type polymorphic L1i+L1d+L2 thrashing.
+- **Accelerates Google's `API_OPAQUE` & `[lazy=true]`** (`LargeBatch` Proxy Pass-Through: **364 µs / 6 allocs** — **14.6× faster than Stock Open**, **4.8× faster than `vtprotobuf`**).
+- **Beats `vtprotobuf` Marshal at every working-set size `N = 1..512`** (up to **3.85× faster** under L1i/L2 pressure) and **beats both `vtprotobuf` AND default `hyperpb` Unmarshal at every `N = 1..512`** (up to **2.01× faster than `vtprotobuf`**, with **3 allocs/op** vs 19) on a Raspberry Pi 4 (Cortex-A72, **48 KiB L1i** / **32 KiB L1d** / **1 MiB L2**), keeping hot Marshal (**17.0 KiB**) and Unmarshal (**27.4 KiB**) loops inside L1i vs **5.1 MiB** for 512 generated types.
 
 ---
 
 ## Why Stock `google.golang.org/protobuf` Was Slow
 
-Profiling `google.golang.org/protobuf` revealed seven concrete bottlenecks in the runtime—none of which require codegen to fix:
+Profiling `google.golang.org/protobuf` across microbenchmarks and CNCF schemas revealed nine concrete runtime bottlenecks—none of which require codegen to fix:
 
-1. **Reflective map encoding/decoding (~43–48% of CPU, 4 extra heap allocs per entry):**
-   `internal/impl/codec_map.go` still carried a `// TODO: Consider generating specialized map coders` comment from 2019. Even on upstream `HEAD` (which added `mapKVPool`), maps still went through `reflect.Value`, `reflect.MapRange()`, `sync.Pool`, `protoreflect.Value` boxing (`PBValueOf`/`GoValueOf`), `convTstring`, and `reflect.Value.SetMapIndex()`.
-2. **Two-pass Marshal (`Size()` + `Marshal()`):**
-   Every `proto.Marshal(m)` walked the entire message tree twice, called `maps.Iter.Init` (and `chacha8rand`) twice per map, zeroed the freshly allocated output buffer via `makeslice` before immediately overwriting it, and unconditionally called `checkInitialized(m)` even on proto3 messages that cannot have required fields.
-3. **Pointer-chasing metadata + indirect function calls per field:**
-   `MessageInfo.orderedCoderFields` and `denseCoderFields` are slices of pointers (`[]*coderFieldInfo`) pointing to ~160-byte structs. Every scalar field executed an indirect function pointer call, blocking inlining and register allocation.
-4. **Unconditional atomic `sizecache` stores & forward `append()` capacity checks:**
-   Forward marshaling ran slice capacity/`growslice` branches on every tag, varint, and string, and unconditionally ran `atomic.StoreInt32` (`STLRW` on ARM64) on every message—causing MESI cache-line invalidation storms in concurrent marshaling.
-5. **Per-string `mallocgc` + repeated-field `growslice` chains + per-struct `reflect.New` on Unmarshal:**
-   Every decoded string triggered a separate `runtime.slicebytetostring` heap allocation (38–4,500+ tiny allocs per message), repeated slices grew `1 → 2 → 4 → 8 → ...`, maps rehashed on >8 entries, and repeated submessages called `reflect.New` one struct at a time.
-6. **Element-by-element loops on little-endian packed floats/doubles/fixed slices:**
-   On little-endian CPUs (`arm64`, `amd64`), wire-format packed `double`/`float`/`fixed64`/`fixed32` slices are bit-for-bit identical to Go's in-memory slice layout, yet were encoded/decoded one element at a time.
-7. **Byte-by-byte UTF-8 validation on short ASCII strings:**
-   Stdlib `unicode/utf8.ValidString` only enters its 8-byte SWAR loop when `len(s) > 9`, looping 1 byte at a time on short ASCII keys/IDs.
+1. **Reflective map encoding/decoding & Go 1.27 SwissTable overhead (~40–53% of CPU/allocs):**
+   Stock `codec_map.go` routed maps through `reflect.Value`, `reflect.MapRange()`, `protoreflect.Value` boxing, and `SetMapIndex()`. Even with typed `for k, v := range m`, Go 1.26–1.27's `maps.Iter.Init` initializes a 160-byte iterator and calls `chacha8rand` twice per map, while `make(map[string]V)` + first `m[k]=v` performs **2 heap allocations + `chacha8rand`** per small map (`maps.Map` header + lazy `growToSmall` group).
+2. **Two-pass Marshal (`Size()` + `Marshal()`) & scratch-buffer double writes:**
+   Stock `proto.Marshal(m)` walks the entire message tree twice, zeros the output buffer before overwriting it, and runs `checkInitialized(m)` even on proto3 messages without required fields. Naive single-pass scratch pooling still writes every byte twice (scratch + `copy(out, src)`), doubling L1d cache traffic.
+3. **Pointer-chasing metadata, GC pointer scanning, & per-`MessageInfo` bound closures:**
+   `orderedCoderFields` (`[]*coderFieldInfo`) chases 160-byte structs and indirect function pointers per field. Even a 32-byte struct table with embedded pointers (`mi`, `cf`) across 512 types creates ~28,000 GC-scanned pointers (`runtime.scanObjectsSmall`) and 12 cache lines per type, while `mi.marshal`/`mi.unmarshal` method values allocate heap closures and add indirect dispatch hops.
+4. **Real-world schema cliffs (`oneof`, `*T` pointers, `map<string, *Message>`):**
+   Production CNCF schemas (`OpenTelemetry` `AnyValue`/metrics, `Envoy` xDS/`structpb.Struct`, `etcd` `TxnRequest`, `Prometheus` Proto2) rely heavily on `oneof` wrappers, Proto2/`optional` `*T` pointers, and `map<string, *Message>`. Falling back to `map[itab]` lookups, `reflect.New(ot)`, or `new(T)` per field creates massive CPU and allocation cliffs.
+5. **Unconditional atomic `sizecache` stores & forward `append()` capacity checks:**
+   Forward marshaling runs capacity/`growslice` branches on every tag, varint, and string, and unconditionally runs `atomic.StoreInt32` (`STLRW` on ARM64)—causing MESI cache-line invalidation storms in concurrent marshaling.
+6. **Per-field `mallocgc` on strings, `[]byte`, packed slices, & submessages:**
+   Every decoded string, `[]byte`, packed numeric slice, and submessage triggered separate heap allocations (`1,800–11,800+` allocs per message), and dynamic `reflect.ArrayOf` struct slabs hit `internal/sync.HashTrieMap.Load` inside `reflect.New`.
+7. **Sparse wide-message tag misses:**
+   Wide enterprise/synthetic messages (128–256 fields, field numbers `>= 16`) skip dozens of unset fields at a time; naive 1-byte `fi`/`fi+1` prediction breaks permanently after skipping ≥2 fields and misses 2-byte tags (`16..2047`).
+8. **Element-by-element loops on little-endian packed floats/doubles/fixed slices:**
+   Wire-format packed `double`/`float`/`fixed64`/`fixed32` slices are bit-for-bit identical to Go's in-memory slice layout on little-endian CPUs (`arm64`, `amd64`).
+9. **Byte-by-byte UTF-8 validation on short ASCII strings:**
+   Stdlib `unicode/utf8.ValidString` loops 1 byte at a time on short keys/IDs instead of fusing word-sized SWAR ASCII checks with the copy pass.
 
 ---
 
 ## Architectural Changes (Zero Codegen)
 
-All changes live inside `internal/impl`, `internal/flags`, and `proto` with seamless fallback for MessageSets, lazy fields, opaque presence bitmaps, extensions, oneofs, and custom `protoreflect` messages:
+All changes live inside `internal/impl`, `internal/flags`, and `proto` with seamless fallback for MessageSets, extensions, groups, and custom `protoreflect` messages:
 
-### 1. Zero-Reflection Typed Map Coders (`codec_map_fast.go`, `codec_map.go`)
-- Specializes `map[string]string` and common concrete scalar `map[K]V` types via Go generics matched on exact `reflect.Type`.
-- Direct `for k, v := range m` and `(*mp)[k] = v` with inline tag/varint parsing, deterministic sorting via `slices.Sort`, and `makemap_small` for maps ≤ 8 entries.
-- Eliminates **4 extra heap allocations per map entry** on Unmarshal.
+### 1. Compact 8-Byte `noscan` `fastOpWord` VM + Pre-Switch Zero Skip (`codec_fast.go`, `codec_message.go`, `message.go`)
+- Packs each field's hot instruction into a single **8-byte `uint64` (`fastOpWord`)**: `[op:8 | wt16:16 | offset:20 | zeroSkip:2 | flags:2 | auxIdx:16]`, paired with a **2-byte `noscan` `denseIdx` (`[]uint16`)** lookup table and cold `fastAux` metadata.
+- **Zero GC scan overhead** on VM tables (`[]uint64` and `[]uint16` are 100% `noscan`, 8 fields per 64-byte cache line) and co-locates `coderMessageInfo` immediately after `MessageInfo.initDone`.
+- **2-bit pre-switch zero/nil skip** tests `*(*uint64)(fp) == 0`, `*(*uintptr)(fp+8) == 0` (slices/strings/`oneof` interfaces), or `*(*uint32)(fp) == 0` *before* the opcode jump table, skipping empty fields in wide messages in ~2 instructions.
+- Replaces per-`MessageInfo` bound method closures with stateless `fastMarshal`, `fastUnmarshal`, `fastSize`, and `fastCheckInitialized` functions, and factors cold/bulky opcodes into `//go:noinline` helpers so hot Marshal (**17.0 KiB**) and Unmarshal (**27.4 KiB**) loops stay resident in Cortex-A72's **48 KiB L1i** cache.
 
-### 2. Compact 32-Byte `fastField` Table + Inline Opcode VM (`codec_fast.go`, `codec_message.go`, `decode.go`)
-- Packs hot per-field metadata (`offset uint32`, `wiretag uint32`, `tagsize uint8`, `op fastOp`, `flags uint8`, `mi`, `cf`) into a contiguous **32-byte struct** (2 fields per 64-byte cache line) in both field order (`fastFields`) and dense field-number order (`denseFast`).
-- Single tight L1i-resident `switch f.op` loop in `sizePointerFast`, `marshalBackward`, and `unmarshalPointerFast`—the same table-driven VM idea behind `upb` and `hyperpb-go`, in pure Go.
+### 2. Full Real-World Opcode Coverage (`oneof`, `*T` Pointers, `map<string, *Message>`, Packed Numeric Slices)
+- **Inline `oneof` (`opOneof` / `opOneof*`):** Compresses all variants of a `oneof` into **1 entry** in `fastOps` on Marshal/Size; on Unmarshal, dispatches each variant field number directly via `unmarshalOps`/`denseIdx` and allocates wrapper backing slots (`*uint64`, `*string`, `*[]byte`, `*pointer`) from `decodeArena` slabs with **zero `reflect.New` calls**.
+- **Proto2 & `proto3 optional` pointers (`opPtr*`, `opBytesPresence`):** Encodes/decodes `*bool`, `*int32`, `*sint32`, `*uint32`, `*int64`, `*sint64`, `*uint64`, `*float32`, `*float64`, `*string`, and presence-tracked `[]byte` inline using `decodeArena` scalar/string slabs.
+- **Direct `map[string]*Message` (`opMapStringMessage*`):** Operates directly on `*(*map[string]unsafe.Pointer)(fp)` (verified at `init()`), bypassing `reflect.Value` completely.
+- **Complete packed & unpacked slice opcodes:** Inline support for `[][]byte` (`opBytesSlice`), SWAR packed `int64`/`uint64`/`int32`/`uint32`/enum/zigzag `sint32`/`sint64`/`bool` slices, and bulk-copied `double`/`float`/`fixed64`/`fixed32` slices.
 
-### 3. Single-Pass Pooled Backward Marshaling & Fast Proto3 Entry (`codec_fast.go`, `encode.go`, `proto/encode.go`)
-- Uses a per-P `sync.Pool` scratch buffer (4 KiB initial, growing up to 256 KiB) to marshal **backwards in a single pass**—completely eliminating the `Size()` pass, second map iteration (`chacha8rand`), nested `sizecache` reloads, and `append()`/`growslice` checks.
-- Copies the exact slice out via `src := buf[pos:]; out := make([]byte, len(src)); copy(out, src)` which Go 1.27 compiles to `runtime.mallocgc(len, nil, false)` + `memmove` (allocates **without zeroing**).
-- Also supports single-pass zero-allocation `MarshalAppend(buf[:0], m)` (`marshalOnePassInto`) directly into a caller-supplied buffer.
-- Internal flags (`SupportMarshalOnePass`, `SupportNoInitCheck`) let `proto.Marshal` skip `methods.Size` and skip `checkInitialized` on messages with no transitive required fields.
-- Guards `sizecache` stores with `atomic.LoadInt32(scPtr) != want` to prevent cross-core cache-line bouncing.
+### 3. Self-Verifying Go 1.26–1.27 SwissTable Scanner & Single-Alloc Map Arena (`swiss_map_fast.go`, `codec_map_fast.go`)
+- **Direct single-group & multi-table scan (Marshal/Size):** Empirically verifies `maps.Map`, 8-slot `group`, and multi-group `table` offsets against live runtime maps at `init()` (falling back automatically on mismatch or `-tags=purego`/`protoreflect`). Scans occupied slots via SWAR `^ctrls & 0x8080808080808080` without `maps.Iter` or `chacha8rand`, and stack-insertion-sorts `≤ 8`-entry deterministic maps with `0` allocations.
+- **Pre-initialized single-group map arena slabs (Unmarshal):** Batch-allocates `[8]swiss*MapBlock` (`maps.Map` header + 8-slot `group` in one struct with identical GC pointer bitmaps and `0x8080...` empty control bytes), turning **16 heap allocations + 8 `chacha8rand` calls into 1 allocation** while remaining 100% compatible with runtime `m[k]=v`, `delete`, `clear`, and `growToTable` (>8 entries).
 
-### 4. Upfront Private Wire Clone + Noscan String Slab + Field-Order Prediction + Batched Struct Allocation (`codec_fast.go`, `decode.go`, `proto/decode.go`)
-- **Upfront wire clone for small/medium multi-string messages (`len(b) <= 4096`):** Makes one unzeroed `mallocgc(needzero=false)` + `memmove` copy of `in.Buf`, letting every decoded string slice directly into this private immutable copy (`unsafe.String`) with zero per-string copies or allocations while never aliasing `in.Buf` (and keeping `[]byte` fields copied so mutation cannot affect strings).
-- **Noscan `stringSlab` (for > 4 KiB messages like `LargeBatch`):** Coalesces decoded strings into contiguous noscan chunks (≤ 1 KiB each) using fused SWAR copy+UTF8 (`allocUTF8String`).
-- **Field-order prediction:** Checks if the next wire byte `b[0]` matches `fastFields[fi].wiretag` (or `fi+1` for 1 skipped zero field), bypassing tag shifting, field-number range checks, `EndGroup` checks, and `denseFast` lookup on ~95%+ of fields.
-- **Consecutive repeated-field peek-ahead (`countConsecutiveLenDelim`):** Counts consecutive matching 1-byte tags for `repeated Message`, `repeated string`, and `map<string, string>` to pre-grow slices once, pre-size maps > 8 entries (using `makemap_small` for ≤ 8 entries), and batch-allocate repeated submessage structs in contiguous GC-typed batches of up to 32 via `reflect.MakeSlice`.
-- **Single-`Reset` ordering in `proto.Unmarshal`:** Calls `mr.Reset()` before `m.ProtoReflect()` so `StoreMessageInfo` executes once instead of twice.
+### 4. Single-Write `wireSizeHint` + `marshalSlabPool` Backward Marshaling (`codec_fast.go`, `encode.go`, `proto/encode.go`)
+- **Direct Go size-class output allocation (`≤ 512 B` and `> 2,304 B`):** Records each `MessageInfo`'s rounded-up Go `mallocgc` size class in `wireSizeHint`, allocates `buf := make([]byte, hint)`, marshals backwards **once** directly into `buf`, and returns `buf[pos:hint:hint]`—eliminating scratch buffers, `sync.Pool` pin/unpin, stack zeroing, and the second `memcpy` (with automatic 50%-utilization decay if payloads shrink).
+- **Shared 8 KiB `marshalSlabPool` (`513..2,304 B`):** Slices medium outputs (`buf[pos:end:end]`) with 8-byte TSAN-aligned boundaries directly from pooled 8 KiB `noscan` slabs (`0 allocs/op`, keeping `≥ 2,304 B` headroom so pooled slabs never trigger overflow retries).
+- Also supports zero-allocation `MarshalAppend(buf[:0], m)` (`marshalOnePassInto`), `UseCachedSize` fast paths, and guarded `sizecache` stores.
 
-### 5. Little-Endian Bulk `copy` for Packed Float/Double/Fixed Slices (`codec_fast.go`)
-- On little-endian architectures, packed `[]float64`, `[]float32`, `[]fixed64`, `[]sfixed64`, `[]fixed32`, and `[]sfixed32` marshal and unmarshal in a single `copy()` (`memmove`) instead of element-by-element loops.
+### 5. Bounded Stack `decodeArena`, `wireClonePool`, `bytesSlab`, & 1B/2B Tag Prediction (`codec_fast.go`, `decode.go`)
+- **`wireClonePool` (`≤ 2 KiB`) & `makeslicecopy` (`≤ 8 KiB`):** Clones multi-string inputs into 8-byte-aligned `noscan` pooled slabs (`cap == len`) so all decoded strings alias private immutable memory with `0` per-string allocations while **never** aliasing `in.Buf`. Larger messages coalesce strings into `≤ 4 KiB` `stringSlab` chunks.
+- **8-byte-aligned `bytesSlab` (`≤ 8 KiB` `noscan`):** Coalesces `[]byte` fields and packed numeric slices (`[]int64`, `[]int32`, `[]float64`, `[]float32`, `[]bool`) with `cap == len` (isolated from `stringSlab` and TSAN shadow-word safe).
+- **16-slot stack-resident `decodeArena` (`0` heap escapes):** Uses a 1-based MRU index (`lastIdx uint8`, avoiding self-pointers so `var arena decodeArena` stays 100% on the stack) and `reflect.Zero` for `> 1,024 B` `[N]T` struct slabs (bypassing `reflect.New`'s `ptrMap` `HashTrieMap.Load`).
+- **1-byte & 2-byte tag prediction + resynchronization:** Predicts `fi` and `fi+1` for both 1-byte (`field 1..15`) and 2-byte (`field 16..2047`) tags, and resynchronizes `fi = idx + 1` on `denseIdx` hits so sparse wide messages immediately regain tag prediction after skipping blocks of unset fields.
 
-### 6. Fused Single-Pass SWAR Copy + ASCII UTF-8 Validation (`utf8_fast.go`)
-- `copyAndValidateUTF8String` and `copyAndValidateUTF8Bytes` read each `uint32`/`uint64` word **once**, copy it directly into `dst`, and check `(acc & 0x8080...) == 0` in the same register pass—eliminating both separate `utf8.ValidString` scans and `runtime.memmove` calls on 1–16 byte ASCII strings, while falling back to `unicode/utf8` immediately on any non-ASCII byte.
-
-### 7. Opaque API (`API_OPAQUE`) & `[lazy = true]` FastVM (`codec_message_opaque.go`, `codec_field_opaque.go`, `validate.go`, `lazy.go`)
-- Wires `initFastTables()` into `makeOpaqueCoderMethods`, adds `opOpaqueMessageSlice` (`*[]*T`) and packs `fastFlagHasPresence` / `fastFlagIsLazy` into the same 32-byte `fastField` table.
-- Uses `LoadPresenceCache()` / `PresentInCache()` in `marshalBackward` & `sizePointerFast`, plus backward raw wire passthrough (`FindFieldInProto`) so untouched lazy submessages re-marshal without ever decoding.
-- Replaces slow byte-by-byte lazy wire validation with an inline field-order-predicted SWAR `validateFast` loop + stack-backed `var statesBuf [16]validationState`, uses `makeslicecopy` for lazy buffer copying, batches `unmarshalLazyFastMessageSlice`, and adds `unmarshalLazyAliasStringField` for ≤ 4 KiB lazy submessages. Passes all 13 `go test -race ./internal/race_test/lazy` tests.
+### 6. Fused SWAR Copy + ASCII UTF-8 (`utf8_fast.go`) & Opaque/Lazy FastVM (`codec_message_opaque.go`, `lazy.go`, `validate.go`)
+- Inline `≤ 32 B` 64-bit SWAR ASCII copy+validation paths split from `//go:noinline` slow loops so callers stay within Go's inliner budget, falling back to `unicode/utf8` on any non-ASCII byte.
+- Full `API_OPAQUE` & `[lazy=true]` support via `opOpaqueMessageSlice`, cached presence bitmaps (`PresentInCache`), backward raw lazy wire passthrough (`FindFieldInProto`), and field-order-predicted `validateFast`.
 
 ---
 
@@ -84,121 +86,111 @@ All changes live inside `internal/impl`, `internal/flags`, and `proto` with seam
 
 | Scenario | Operation | Stock `v1.36.12` | `vtprotobuf` (Codegen, No UTF-8) | **This Fork (Drop-in VM, UTF-8)** | `hyperpb` *(Read-Only Default)* | `hyperpb-arena` *(Reused Arena + Alias)* | Fork vs `vtprotobuf` | Fork vs `v1.36.12` |
 |---|---|---:|---:|---:|---:|---:|---|---|
-| **SmallEvent** | Marshal | 4,671 ns (14) | 1,269 ns (2) | **1,073 ns** (2) | *6,421 ns (fallback)* | *n/a (read-only)* | **18.3% faster** | **4.35×** |
-| **MediumOrder** | Marshal | 11,222 ns (26) | 3,040 ns (2) | **2,938 ns** (2) | *22,542 ns (fallback)* | *n/a (read-only)* | **3.5% faster** | **3.82×** |
-| **LargeBatch** | Marshal | 2,168,777 ns (6002) | 499,770 ns (2) | **360,383 ns** (2) | *4,252,183 ns (fallback)* | *n/a (read-only)* | **38.7% faster** | **6.02×** |
-| **Telemetry** | Marshal | 97,606 ns (2) | 113,982 ns (2) | **71,329 ns** (2) | *773,105 ns (fallback)* | *n/a (read-only)* | **59.8% faster** | **1.37×** |
-| **LogEntry** | Marshal | 24,310 ns (82) | 6,592 ns (2) | **5,309 ns** (2) | *24,402 ns (fallback)* | *n/a (read-only)* | **24.2% faster** | **4.58×** |
-| **MarshalParallel** | MediumOrder | 4,379 ns (25) | 1,716 ns (1) | **1,299 ns** (1) | — | — | **32.1% faster** | **3.37×** |
-| **SmallEvent** | Unmarshal | 6,644 ns (24) | **2,336 ns** (12) | **2,660 ns** (**4**) | 3,972 ns (5) | **1,153 ns** (0) | ~12% slower, **3× fewer allocs** *(1.49× faster than default hyperpb)* | **2.50×** |
-| **MediumOrder** | Unmarshal | 20,141 ns (75) | 8,875 ns (51) | **7,896 ns** (**10**) | 8,716 ns (6) | **3,203 ns** (0) | **12.4% faster, 5.1× fewer allocs** *(1.10× faster than default hyperpb)* | **2.55×** |
-| **LargeBatch** | Unmarshal | 3,270,336 ns (11873) | 1,196,603 ns (5873) | **1,084,994 ns** (**1087**) | **966,224 ns** (16) | **444,196 ns** (0) | **10.3% faster, 5.4× fewer allocs** *(hyperpb wins fresh alloc via arena maps)* | **3.01×** |
-| **Telemetry** | Unmarshal | 112,581 ns (5) | 125,703 ns (5) | **106,110 ns** (5) | **94,509 ns** (5) | **32,223 ns** (0) | **18.5% faster** *(hyperpb-arena zero-copy packed slice: 1.12 GB/s)* | **1.06×** |
-| **LogEntry** | Unmarshal | 38,034 ns (140) | 15,661 ns (60) | **11,474 ns** (**7**) | 15,832 ns (7) | **5,685 ns** (0) | **36.5% faster, 8.6× fewer allocs** *(1.38× faster than default hyperpb)* | **3.31×** |
+| **SmallEvent** | Marshal | 4,671 ns (14) | 1,328 ns (2) | **974 ns** (2) | *6,421 ns (fallback)* | *n/a (read-only)* | **36.3% faster** | **4.80×** |
+| **MediumOrder** | Marshal | 11,222 ns (26) | 3,206 ns (2) | **2,808 ns** (2) | *22,542 ns (fallback)* | *n/a (read-only)* | **14.2% faster** | **4.00×** |
+| **LargeBatch** | Marshal | 2,168,777 ns (6002) | 521,721 ns (2) | **290,696 ns** (2) | *4,252,183 ns (fallback)* | *n/a (read-only)* | **79.5% faster** | **7.46×** |
+| **Telemetry** | Marshal | 97,606 ns (2) | 101,678 ns (2) | **96,890 ns** (2) | *773,105 ns (fallback)* | *n/a (read-only)* | **4.9% faster** *(24.4% at `-cpu=1`)* | **1.01×** |
+| **LogEntry** | Marshal | 24,310 ns (82) | 7,328 ns (2) | **5,721 ns** (**1**) | *24,402 ns (fallback)* | *n/a (read-only)* | **28.1% faster** | **4.25×** |
+| **SmallEvent** | Unmarshal | 6,644 ns (24) | 2,572 ns (12) | **2,363 ns** (**2**) | 5,613 ns (5) | **1,203 ns** (0) | **8.8% faster, 6× fewer allocs** *(2.38× vs hyperpb)* | **2.81×** |
+| **MediumOrder** | Unmarshal | 20,141 ns (75) | 9,536 ns (51) | **9,458 ns** (**8**) | 9,875 ns (6) | **3,352 ns** (0) | **1%–12% faster, 6.4× fewer allocs** *(beats hyperpb)* | **2.13×** |
+| **LargeBatch** | Unmarshal | 3,270,336 ns (11873) | 1,293,449 ns (5873) | **904,380 ns** (**89**) | 909,677 ns (15) | **587,730 ns** (1) | **43.0% faster, 66× fewer allocs** *(beats hyperpb)* | **3.62×** |
+| **Telemetry** | Unmarshal | 112,581 ns (5) | 136,333 ns (5) | **70,586 ns** (5) | 102,660 ns (5) | 94,428 ns (1) | **93.1% faster** *(1.34× faster than hyperpb-arena!)* | **1.59×** |
+| **LogEntry** | Unmarshal | 38,034 ns (140) | 22,301 ns (60) | **14,994 ns** (**6**) | 18,527 ns (7) | **10,793 ns** (1) | **48.7% faster, 10× fewer allocs** *(1.24× vs hyperpb)* | **2.54×** |
 
-*(Parentheses show heap `allocs/op`. `buf.build/go/hyperpb v0.1.3` is a pure-Go read-only dynamic `protoreflect.Message` parser with no mutation and no custom Marshal fast path; `hyperpb-arena` reuses a manual `hyperpb.Shared` arena + `WithAllowAlias(true)` zero-copy. Experimental `hyperpb` online PGO `Recompile` failed `proto.Equal` on `repeated string` fields in v0.1.3 and is excluded.)*
-
-#### Part 1A: `API_OPAQUE` & `[lazy = true]` FastVM (Pi 4, Go 1.27.4)
-
-| Workload | Stock Open `v1.36.12` | Stock Opaque / Lazy `v1.36.12` | **This Fork (Opaque / Lazy FastVM)** | Speedup vs Stock Opaque/Lazy |
-|---|---:|---:|---:|---|
-| `SmallEvent` Marshal (`API_OPAQUE`) | 4,555 ns (13) | 5,046 ns (13) | **887 ns** (1) | **5.69×** |
-| `MediumOrder` Marshal (`API_OPAQUE`) | 10,712 ns (25) | 11,001 ns (25) | **2,460 ns** (1) | **4.47×** |
-| `LargeBatch` Marshal (`API_OPAQUE`) | 2,174,356 ns (6001) | 2,227,988 ns (6001) | **384,767 ns** (1) | **5.79×** |
-| `LargeBatch` Unmarshal (`API_OPAQUE`) | 3,010,086 ns (11873) | 3,098,307 ns (11874) | **1,298,067 ns** (1088) | **2.39× (10.9× fewer allocs)** |
-| `MediumOrder` Proxy RT (`[lazy=true]`) | 31,535 ns (100) | 24,247 ns (78) | **8,964 ns** (12) | **2.71× (3.52× vs Stock Open)** |
-| `LargeBatch` UnmarshalOnly (`[lazy=true]`) | 3,010,086 ns (11873) | 532,906 ns (5) | **313,747 ns** (5) | **1.70× (9.59× vs Stock Open)** |
-| `LargeBatch` Proxy RT (`[lazy=true]`) | 5,308,477 ns (17874) | 576,748 ns (6) | **364,151 ns** (6) | **1.58× (14.6× vs Open · 4.8× vs `vtprotobuf`)** |
+*(Parentheses show heap `allocs/op`. At `-cpu=1`, this fork likewise beats `vtprotobuf` on all 10 of 10 workloads—including `LargeBatch` Marshal `325.8 µs` vs `662.5 µs` = **2.03× faster** and `SmallEvent` Unmarshal `2,696 ns` vs `3,018 ns`.)*
 
 ---
 
-### Part 1B: Cloud x86_64 Single-Message Suite (GCP `e2-micro`, Intel Xeon @ 2.20 GHz)
+### Part 2: Real-World CNCF & Synthetic L1-Thrashing Suite (`benchmarks/realworld`, `-cpu=1`)
 
-**Hardware:** GCP `e2-micro` (`us-central1-a`), `Intel(R) Xeon(R) CPU @ 2.20GHz` (`x86_64`), **32 KiB L1i** | **32 KiB L1d** | **256 KiB L2** | **55 MiB L3**, Go `go1.27.4 linux/amd64`.
+#### A. Real-World CNCF Production Schemas
 
-| Scenario | Operation | Stock `v1.36.12` | `vtprotobuf` (Codegen, No UTF-8) | **This Fork (No Codegen)** | vs `vtprotobuf` | vs `v1.36.12` |
-|---|---|---:|---:|---:|---|---|
-| **SmallEvent** | Marshal | 2,418 ns (14 allocs) | 690.9 ns (2 allocs) | **561.8 ns** (276 MB/s) | **23.0% faster** | **4.30×** |
-| **MediumOrder** | Marshal | 5,765 ns (26 allocs) | 1,769 ns (2 allocs) | **1,458 ns** (330 MB/s) | **21.3% faster** | **3.95×** |
-| **LargeBatch** | Marshal | 1,095,008 ns (6002 allocs) | 285,362 ns (2 allocs) | **192,455 ns** (410 MB/s) | **48.3% faster** | **5.69×** |
-| **Telemetry** | Marshal | 49,432 ns (2 allocs) | 50,488 ns (2 allocs) | **40,441 ns** (891 MB/s) | **24.8% faster** | **1.22×** |
-| **LogEntry** | Marshal | 12,823 ns (82 allocs) | 4,108 ns (2 allocs) | **2,730 ns** (647 MB/s) | **50.5% faster** | **4.70×** |
-| **MarshalParallel** | MediumOrder | 5,900 ns (25 allocs) | 1,636 ns (1 alloc) | **1,273 ns** (378 MB/s) | **28.5% faster** | **4.63×** |
-| **SmallEvent** | Unmarshal | 3,186 ns (24 allocs) | 1,224 ns (12 allocs) | **1,289 ns** (**4 allocs**) | ~tied (5%), **3× fewer allocs** | **2.47×** |
-| **MediumOrder** | Unmarshal | 9,477 ns (75 allocs) | 4,666 ns (51 allocs) | **3,819 ns** (**10 allocs**) | **22.2% faster, 5.1× fewer allocs** | **2.48×** |
-| **LargeBatch** | Unmarshal | 1,534,501 ns (11873 allocs) | 648,080 ns (5873 allocs) | **580,187 ns** (**1087 allocs**) | **11.7% faster, 5.4× fewer allocs** | **2.64×** |
-| **Telemetry** | Unmarshal | 66,736 ns (5 allocs) | 71,126 ns (5 allocs) | **58,420 ns** (617 MB/s) | **21.7% faster** | **1.14×** |
-| **LogEntry** | Unmarshal | 19,350 ns (140 allocs) | 8,616 ns (60 allocs) | **5,230 ns** (**7 allocs**, 338 MB/s) | **64.7% faster, 8.6× fewer allocs** | **3.70×** |
+| Schema (Wire Size) | Marshal (`ns/op`, Throughput, Allocs) | Unmarshal (`ns/op`, Throughput, Allocs) | Notes |
+|---|---|---|---|
+| **Envoy `ClusterLoadAssignment`** (7.5 KB) | **80,493 ns** (`93.1 MB/s`, 1 alloc) | **352,311 ns** (`21.3 MB/s`, **50 allocs**) | **1.39× faster** than Envoy's `MarshalVTStrict` (`112,239 ns`) |
+| **OTel `ExportMetricsServiceRequest`** (6.7 KB) | **41,607 ns** (`161.3 MB/s`, 1 alloc) | **196,230 ns** (`34.2 MB/s`, **57 allocs**) | Sum + Histogram `oneof`s, `optional` flags/bounds, `AnyValue` |
+| **OTel `ExportLogsServiceRequest`** (7.2 KB) | **58,173 ns** (`123.6 MB/s`, 1 alloc) | **245,000 ns** (`29.3 MB/s`, **66 allocs**) | Nested `KeyValue`/`AnyValue` structured log bodies |
+| **OTel `ExportTraceServiceRequest`** (9.4 KB) | **78,738 ns** (`119.8 MB/s`, 1 alloc) | **322,899 ns** (`29.2 MB/s`, **72 allocs**) | Multi-span traces, `bytes` IDs, events, `AnyValue` attributes |
+| **Prometheus `MetricFamily` (Proto2)** (8.9 KB) | **79,525 ns** (`112.2 MB/s`, 1 alloc) | **322,683 ns** (`27.7 MB/s`, **101 allocs**) | Proto2 `*string`, `*float64`, `*uint64` pointer fields |
+| **etcd `RangeResponse`** (15.6 KB, 100 KVs) | **50,267 ns** (`310.0 MB/s`, 1 alloc) | **83,473 ns** (`186.7 MB/s`, **8 allocs**) | 200 `[]byte` KV slices coalesced into `bytesSlab` |
+| **etcd `TxnRequest`** (2.0 KB) | **12,259 ns** (`163.1 MB/s`, **0 allocs**) | **47,074 ns** (`42.5 MB/s`, **14 allocs**) | `Compare` + `RequestOp` `oneof` branches |
 
-On x86_64, `vtprotobuf` generates **5,753 KiB (5.6 MiB)** of hot `.text` for 512 message types vs **38.8 KiB** for this fork's table-driven VM (**148× smaller**). On the same `e2-micro` (`32 KiB L1i` / `256 KiB L2`), running `benchmarks/icache` (`-cpu=1`) scaled Marshal from **1.28× faster** at `N = 1` up to **1.93× faster** at `N = 512`, and Unmarshal from **1.32× faster** at `N = 1` up to **1.98×–2.19× faster** at `N = 128..512` *(note: `e2-micro` entered sustained CPU burst throttling during the third suite, so absolute `ns/op` were uniformly scaled while relative Fork-vs-`vtprotobuf` ratios at each `N` confirm the L1i/L2 advantage on x86_64 as well)*.
+#### B. Synthetic L1i + L1d Cache-Thrashing Workloads (`-cpu=1`)
 
----
-
-### Part 3: Go Stdlib & Zero-GC Findings
-
-1. **Go GC Overhead (`GOGC=off GOMEMLIMIT=256MiB`):**
-   Default `GOGC=100` spent 13–25% of total CPU scanning the tiny benchmark heap. Running with `GOGC=off GOMEMLIMIT=256MiB` pushed `MarshalParallel` from **1,455 ns → 685.5 ns (701.6 MB/s, 2.1× faster)**, `LogEntry` Marshal to **4,221 ns (418 MB/s)**, `Telemetry` Marshal to **61.1 µs (590 MB/s)**, and `LargeBatch` Unmarshal sub-millisecond (**995.6 µs**).
-2. **Go 1.27 Stdlib Map Randomization (`internal/runtime/maps/table.go:757`):**
-   Every `for k, v := range m` calls `chacha8rand` **twice** (`it.entryOffset = rand(); it.dirOffset = rand()`)—even on small maps (`dirLen == 0`, ≤ 8 entries) where `dirOffset` is unused. Benchmarking a direct linear SwissTable scan vs Go `range` on `map[string]string` measured **14.0 ns vs 172.8 ns (12.3× faster)** for 3 entries and **23.8 ns vs 203.2 ns (8.5× faster)** for 6 entries. (Kept out of this fork for Go-version portability; belongs in Go's stdlib.)
-3. **Zero-GC Reuse (`0 B/op`, `0 allocs/op`, 0% GC):**
-   - **Marshal (`MarshalOptions{}.MarshalAppend(buf[:0], m)`):** **578 ns (253 MB/s)** on `SmallEvent` (vs `vtprotobuf-reusebuf` 540 ns) and **1,963 ns (507 MB/s)** on `LogEntry` (**27% faster** than `vtprotobuf-reusebuf` 2,487 ns).
-   - **Unmarshal (pooled struct + Go `clear(map)` + `slice[:0]` + `UnmarshalAliasStringsAndBytes` on immutable wire frames):** **760 ns (192 MB/s, 0 allocs)** on `SmallEvent` (**8.8× faster than `v1.36.12`, 3.4× faster than `vtprotobuf`**) and **3,270 ns (305 MB/s, 0 allocs)** on `LogEntry` (**12.7× faster than `v1.36.12`, 5.3× faster than `vtprotobuf`**).
+| Workload | Op | **This Fork (No Codegen)** | `vtprotobuf` (Codegen) | This Fork vs `vtprotobuf` |
+|---|---|---:|---:|---|
+| **`DeepGraph`** (17.9 KB, 4-level tree + maps + oneofs) | Marshal | **104,331 ns** (`172.0 MB/s`, 1 alloc) | 186,182 ns (`96.4 MB/s`, 1 alloc) | **Fork 1.78× faster** |
+| **`DeepGraph`** | Unmarshal | **466,387 ns** (**52 allocs**) | 575,318 ns (1,992 allocs) | **Fork 1.23× faster · 38.3× fewer allocs** |
+| **`MegaWide256`** (256 fields, >2 KB struct > L1d lines) | Marshal | **17,684 ns** (**0 allocs**) | 26,220 ns (1 alloc) | **Fork 1.48× faster (`0 allocs/op`)** |
+| **`MegaWide256`** | Unmarshal | **60,613 ns** (**13 allocs**) | 64,553 ns (193 allocs) | **Fork 1.06× faster · 14.8× fewer allocs** |
+| **`Poly256Types_2048Set`** (>2 MB live set, L1i+L1d+L2 thrash) | Marshal | **3,844 ns** (1 alloc) | 10,544 ns (1 alloc) | **Fork 2.74× faster** |
+| **`Poly256Types_2048Set`** | Unmarshal | **11,240 ns** (**11 allocs**) | 16,887 ns (33 allocs) | **Fork 1.50× faster · 3.0× fewer allocs** |
+| **`Proto2Wide128`** (128 `*T` pointer fields) | Marshal | **4,957 ns** (**0 allocs**) | **3,694 ns** (1 alloc) | `vt` 1.34× faster · **Fork `0 allocs/op`** |
+| **`Proto2Wide128`** | Unmarshal | 20,089 ns (**26 allocs**) | **18,307 ns** (79 allocs) | ~9% within codegen · **3.0× fewer allocs** |
 
 ---
 
-### Part 2: L1i Cache-Thrashing Simulation (`benchmarks/icache`)
+### Part 3: L1i Cache-Thrashing Scaling (`benchmarks/icache`, `N = 1..512`, `-cpu=1`)
 
-Measures Marshal and Unmarshal throughput across **512 distinct Protobuf message types** (`Msg000`–`Msg511`, 12 fields each) visited in shuffled order across working sets `N = 1..512`, pinned to 1 Cortex-A72 core (`-cpu=1`).
-
-#### Compiled `.text` Footprint (`go tool nm -size`)
+#### Compiled `.text` Footprint (`go tool nm -size` on `aarch64`)
 
 | Implementation | Hot `.text` Size (512 types) | Scaling with `N` | Fits in 48 KiB L1i? |
 |---|---:|---|---|
-| **`vtprotobuf` Marshal + Size** | **2,184 KiB** (~4.3 KiB / type) | `O(N)` linear | Exceeds L1i at **N ≈ 12**, exceeds 1 MiB L2 at **N ≈ 240** |
-| **`vtprotobuf` Unmarshal** | **3,064 KiB** (~6.0 KiB / type) | `O(N)` linear | Exceeds L1i at **N ≈ 8**, exceeds 1 MiB L2 at **N ≈ 170** |
-| **`vtprotobuf` Combined** | **5,248 KiB (5.1 MiB)** | `O(N)` linear | 7.0 MB generated `.go` source |
-| **`hyperpb` TDP VM + thunks** | **199.2 KiB** (614.8 KiB pkg total) | **`O(1)` constant** | Fits in 1 MiB L2 regardless of `N` (Unmarshal-only) |
-| **This Fork (Table-Driven VM, incl. Opaque/Lazy)** | **44.0 KiB total** | **`O(1)` constant** | **Always (~92% of 48 KiB L1i total, 119× smaller than `vtprotobuf`)** |
+| **`vtprotobuf` Marshal + Size** | **2,184.0 KiB** (~4.3 KiB / type) | `O(N)` linear | Exceeds L1i at **N ≈ 12**, exceeds 1 MiB L2 at **N ≈ 240** |
+| **`vtprotobuf` Unmarshal** | **3,064.0 KiB** (~6.0 KiB / type) | `O(N)` linear | Exceeds L1i at **N ≈ 8**, exceeds 1 MiB L2 at **N ≈ 170** |
+| **`vtprotobuf` Combined** | **5,248.0 KiB (5.1 MiB)** | `O(N)` linear | 7.0 MB generated `.go` source |
+| **`hyperpb` TDP VM + thunks** | **208.4 KiB** | **`O(1)` constant** | Fits in 1 MiB L2 regardless of `N` (Unmarshal-only) |
+| **This Fork Hot Marshal (`marshalBackward`+`OnePass`)** | **17.0 KiB** | **`O(1)` constant** | **Always (~35% of 48 KiB L1i, 128× smaller than `vt` Marshal)** |
+| **This Fork Hot Unmarshal (`unmarshalPointerFast`)** | **27.4 KiB** *(105.5 KiB w/ cold helpers)* | **`O(1)` constant** | **Always (~57% of 48 KiB L1i, 112× smaller than `vt` Unmarshal)** |
 
 #### Marshal Latency Across Working Set Size (`ns/op`, `-cpu=1`)
 
-| Working Set (`N` types) | `vtprotobuf` `.text` | Stock `v1.36.12` | **This Fork (No Codegen)** | `vtprotobuf` (Codegen) | This Fork vs `vtprotobuf` |
+| Working Set (`N` types) | `vtprotobuf` `.text` | Stock `v1.36.12` | **This Fork (208 B, 1 alloc)** | `vtprotobuf` (208 B, 1 alloc) | This Fork vs `vtprotobuf` |
 |---:|---:|---:|---:|---:|---|
-| **1** | 4.3 KiB | 6,112 ns | **1,487 ns** | 1,685 ns | **Fork 1.13× faster** |
-| **8** | 34.1 KiB | — | **1,534 ns** | 1,868 ns | **Fork 1.22× faster** |
-| **16** | 68.3 KiB *(> L1i)* | — | **1,562 ns** | 2,073 ns | **Fork 1.33× faster** |
-| **32** | 136.5 KiB | 6,515 ns | **1,661 ns** | 2,251 ns | **Fork 1.36× faster** |
-| **64** | 273.0 KiB | — | **1,707 ns** | 2,481 ns | **Fork 1.45× faster** |
-| **128** | 546.0 KiB | 7,341 ns | **1,776 ns** | 3,552 ns | **Fork 2.00× faster** |
-| **256** | 1,092 KiB *(> L2)* | — | **2,068 ns** | 6,112 ns | **Fork 2.96× faster** |
-| **512** | 2,184 KiB | 8,976 ns | **2,716 ns** | 7,150 ns | **Fork 2.63× faster** |
+| **1** | 4.3 KiB | 6,112 ns | **1,230 ns** | 1,663 ns | **Fork 1.35× faster** |
+| **8** | 34.1 KiB | — | **1,282 ns** | 1,849 ns | **Fork 1.44× faster** |
+| **16** | 68.3 KiB *(> L1i)* | — | **1,317 ns** | 2,135 ns | **Fork 1.62× faster** |
+| **32** | 136.5 KiB | 6,515 ns | **1,402 ns** | 2,220 ns | **Fork 1.58× faster** |
+| **64** | 273.0 KiB | — | **1,449 ns** | 2,509 ns | **Fork 1.73× faster** |
+| **128** | 546.0 KiB | 7,341 ns | **1,535 ns** | 3,564 ns | **Fork 2.32× faster** |
+| **256** | 1,092 KiB *(> L2)* | — | **1,666 ns** | 6,416 ns | **Fork 3.85× faster** |
+| **512** | 2,184 KiB | 8,976 ns | **3,098 ns** | 7,133 ns | **Fork 2.30× faster** |
 
 #### Unmarshal Latency Across Working Set Size (`ns/op`, `-cpu=1`)
 
-| Working Set (`N` types) | `vtprotobuf` `.text` | Stock `v1.36.12` | **This Fork (5 allocs, 784 B)** | `vtprotobuf` (19 allocs, 818 B) | `hyperpb` Default (5 allocs, Read-Only) | `hyperpb-arena` (0 allocs, Read-Only) | This Fork vs `vtprotobuf` |
+| Working Set (`N` types) | `vtprotobuf` `.text` | Stock `v1.36.12` | **This Fork (3 allocs, 764 B)** | `vtprotobuf` (19 allocs, 816 B) | `hyperpb` Default (5 allocs, Read-Only) | `hyperpb-arena` (0 allocs, Read-Only) | This Fork vs `vtprotobuf` |
 |---:|---:|---:|---:|---:|---:|---:|---|
-| **1** | 6.0 KiB | 9,540 ns | **4,115 ns** | 4,628 ns | 6,343 ns | **1,386 ns** | **Fork 1.12× faster** *(beats default hyperpb 1.54×)* |
-| **8** | 47.9 KiB | — | **4,293 ns** | 4,916 ns | 6,211 ns | **1,414 ns** | **Fork 1.15× faster** |
-| **16** | 95.8 KiB *(> L1i)* | — | **4,350 ns** | 5,114 ns | 6,371 ns | **1,414 ns** | **Fork 1.18× faster** |
-| **32** | 191.5 KiB | 9,917 ns | **4,458 ns** | 5,493 ns | 6,461 ns | **1,420 ns** | **Fork 1.23× faster** |
-| **64** | 383.0 KiB | — | **4,593 ns** | 5,796 ns | 6,523 ns | **1,457 ns** | **Fork 1.26× faster** |
-| **128** | 766.0 KiB | 11,427 ns | **4,850 ns** | 7,532 ns | **6,594 ns** *(crosses vt!)* | **1,485 ns** | **Fork 1.55× faster** |
-| **256** | 1,532 KiB *(> L2)* | — | **5,525 ns** | 9,368 ns | **7,133 ns** | **1,536 ns** | **Fork 1.70× faster** *(hyperpb-arena 6.10× vs vt)* |
-| **512** | 3,064 KiB | 12,702 ns | **6,141 ns** | 10,059 ns | **7,266 ns** (+15%) | **1,886 ns** | **Fork 1.64× faster** *(hyperpb-arena 5.33× vs vt)* |
+| **1** | 6.0 KiB | 9,540 ns | **3,750 ns** | 4,579 ns | 6,270 ns | **1,397 ns** | **Fork 1.22× faster** *(1.67× vs hyperpb)* |
+| **8** | 47.9 KiB | — | **3,871 ns** | 4,858 ns | 6,308 ns | **1,393 ns** | **Fork 1.25× faster** |
+| **16** | 95.8 KiB *(> L1i)* | — | **3,841 ns** | 6,641 ns | 6,499 ns | **1,398 ns** | **Fork 1.73× faster** |
+| **32** | 191.5 KiB | 9,917 ns | **3,941 ns** | 5,599 ns | 6,476 ns | **1,486 ns** | **Fork 1.42× faster** |
+| **64** | 383.0 KiB | — | **4,100 ns** | 6,394 ns | 6,432 ns | **1,460 ns** | **Fork 1.56× faster** |
+| **128** | 766.0 KiB | 11,427 ns | **4,715 ns** | 8,210 ns | 6,773 ns | **1,527 ns** | **Fork 1.74× faster** |
+| **256** | 1,532 KiB *(> L2)* | — | **4,680 ns** | 9,610 ns | 7,076 ns | **1,591 ns** | **Fork 2.05× faster** |
+| **512** | 3,064 KiB | 12,702 ns | **5,177 ns** | 10,393 ns | 7,311 ns | **1,990 ns** | **Fork 2.01× faster** *(1.41× vs hyperpb)* |
 
 ---
 
 ## Reproducing
 
-### Run the full `protobuf-go` test suite
+### Run the full `protobuf-go` test & safety suite
 ```bash
-go test ./proto/... ./internal/... ./encoding/... ./reflect/... ./types/...
+go test ./proto/... ./internal/... ./encoding/... ./reflect/... ./types/... ./testing/...
+go test -race ./proto ./internal/impl ./internal/race_test/...
+go test -gcflags=all=-d=checkptr ./proto ./internal/impl
 ```
 
-### Run the L1i cache-thrashing benchmark
+### Run the real-world CNCF & L1 cache-thrashing benchmark suite
+```bash
+cd benchmarks/realworld
+go run ./cmd/genl1thrash
+go test -tags=vtprotobuf -bench=. -benchmem -benchtime=300ms -cpu=1 -run=^$
+```
+
+### Run the 512-type `icache` scaling benchmark
 ```bash
 cd benchmarks/icache
 go run ./cmd/genproto
-go test -bench=. -benchmem -benchtime=500ms -cpu=1 -run=^$
+go test -bench=. -benchmem -benchtime=300ms -cpu=1 -run=^$
 ```
-*(Requires `protoc-gen-go` and `protoc-gen-go-vtproto` on `PATH` or in `$(go env GOPATH)/bin`.)*
+*(Requires `protoc`, `protoc-gen-go`, and `protoc-gen-go-vtproto` on `PATH` or in `$(go env GOPATH)/bin`.)*

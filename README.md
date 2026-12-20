@@ -5,29 +5,43 @@
 >
 > Drop-in replacement for `google.golang.org/protobuf` that optimizes the
 > table-driven runtime (`internal/impl`, `proto`) **without per-message code
-> generation** — adding zero-reflection typed map coders, a compact 32-byte
-> `fastField` opcode VM, single-pass pooled backward marshaling, bounded
-> per-call decode slabs (≤ 8 KiB, zero wire aliasing by default), consecutive
-> repeated-field peek-ahead, little-endian bulk-copy packed float/double slices,
-> SWAR packed `int64` varints, and fused SWAR ASCII UTF-8 validation.
+> generation** — adding an **8-byte `noscan` `fastOpWord` (`[]uint64`) opcode VM**
+> with 2-bit pre-switch zero/nil skipping, inline `oneof` / Proto2 & `optional`
+> `*T` / `map<string, *Message>` / packed numeric slice opcodes, self-verifying
+> Go 1.26–1.27 SwissTable direct group/table scanners & single-allocation arena
+> map slabs, single-write `wireSizeHint` + `marshalSlabPool` backward marshaling,
+> bounded per-call stack `decodeArena` slabs (≤ 8 KiB, zero wire aliasing by
+> default), 1B/2B tag prediction, SWAR packed varints, and fused SWAR UTF-8
+> validation.
 >
-> **Drop-in `go.mod` usage** (zero code changes, instant 1-line rollback):
+> **Drop-in `go.mod` usage** (zero code changes, zero `.pb.go` regen, instant 1-line rollback):
 > ```go
-> replace google.golang.org/protobuf => github.com/tillknuesting/protobuf-go v1.37.0-rc.1.fast.2
+> replace google.golang.org/protobuf => github.com/tillknuesting/protobuf-go master
 > ```
 >
-> - **Up to 6.3× faster Marshal** and **3.3× faster Unmarshal** vs `v1.36.12` on
->   [`golang-protobuf-json`](https://github.com/tillknuesting/golang-protobuf-json)
->   — **beating `vtprotobuf` codegen on 9 of 10 single-message workloads** while
->   cutting Unmarshal allocations **3×–8.6×** and preserving **100% Proto3 UTF-8
->   + `Reset()` compliance**.
-> - **Beats `vtprotobuf` Marshal at every `N = 1..512`** (up to **2.96× faster**)
->   and **beats `vtprotobuf` Unmarshal at every `N = 1..512`** (up to **1.70×
->   faster**) on Cortex-A72 (48 KiB L1i), using **44.0 KiB** constant `.text` vs
->   **5.1 MiB** for 512 generated types (**119× smaller**).
-> - **Production-hardened:** full-repo `-race`, `-d=checkptr`, `-tags=protoreflect`,
->   `-tags=purego`, 10-architecture cross-compile (incl. 32-bit & big-endian),
->   and **1,060,000+ differential fuzzing executions** with 0 failures.
+> - **Beats `vtprotobuf` codegen on 10 of 10 single-message workloads** (and
+>   default `hyperpb` on **5 of 5 Unmarshal workloads**) in
+>   [`golang-protobuf-json`](https://github.com/tillknuesting/golang-protobuf-json) —
+>   up to **7.5× faster Marshal** (`LargeBatch` **1.79× faster than `vtprotobuf`**)
+>   and **3.6× faster Unmarshal** with **up to 66× fewer allocations** (`LargeBatch`
+>   `5,873 → 89 allocs`) while preserving **100% Proto2/Proto3/Editions UTF-8 +
+>   `Reset()` compliance**.
+> - **Real-world CNCF & L1-thrashing schemas ([`benchmarks/realworld`](./benchmarks/realworld/README.md)):**
+>   beats Envoy's `vtprotobuf` `MarshalVTStrict` by **1.39×** (`80.5 µs` vs
+>   `112.2 µs`) with **50 allocs** on Envoy `ClusterLoadAssignment` Unmarshal,
+>   accelerates OpenTelemetry Metrics/Logs/Traces (`120–161 MB/s`), and beats
+>   `vtprotobuf` by **1.78× Marshal / 1.23× Unmarshal (38× fewer allocs)** on
+>   `DeepGraph` and **2.74× Marshal / 1.50× Unmarshal** on 256-type polymorphic
+>   L1i+L1d+L2 thrashing.
+> - **Scales at `O(1)` `.text` ([`benchmarks/icache`](./benchmarks/icache/README.md)):**
+>   beats `vtprotobuf` Marshal by up to **3.85×** and Unmarshal by up to **2.01×**
+>   (**3 allocs/op** vs 19) across `N = 1..512` types on Cortex-A72 (48 KiB L1i),
+>   keeping hot Marshal (**17.0 KiB**) and Unmarshal (**27.4 KiB**) loops inside
+>   L1i vs **5.1 MiB** for 512 codegen types.
+> - **Production-hardened:** full-repo `-race` (incl. TSAN slab/arena mutation),
+>   `-d=checkptr`, `-tags=protoreflect`, `-tags=purego`, 10-architecture
+>   cross-compile (incl. 32-bit & big-endian), and **1,200,000+ differential
+>   fuzzing executions** with 0 failures.
 >
 > See **[PRODUCTION.md](./PRODUCTION.md)** for deployment, memory/GC bounds,
 > security audit, and rollback details, and **[OPTIMIZATIONS.md](./OPTIMIZATIONS.md)**

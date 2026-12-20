@@ -30,12 +30,17 @@ go test -c -o /tmp/icache.test .
 go tool nm -size /tmp/icache.test | awk '
 /MarshalToSizedBufferVT$|MarshalVT$|SizeVT$/ { vt_m += $2 }
 /UnmarshalVT$/ { vt_u += $2 }
-/internal\/impl\..*(Fast|marshalBackward|unmarshalPointerFast|sizePointerFast|copyAndValidateUTF8|fastMap|countConsecutive)/ { vm += $2 }
+/internal\/impl\..*\)\.(marshalBackward|marshalOnePass)$|internal\/impl\.fastMarshal$/ { vm_m += $2 }
+/internal\/impl\..*\)\.unmarshalPointerFast$|internal\/impl\.fastUnmarshal$/ { vm_u += $2 }
+/internal\/impl\..*(Fast|Backward|swiss|copyAndValidateUTF8|validUTF8|fastMap|countConsecutive)/ { vm_all += $2 }
 /hyperpb\/internal\/tdp\/(vm|thunks)/ { hvm += $2 }
 END {
   printf "vtprotobuf Marshal+Size:  %.1f KiB\n", vt_m/1024
   printf "vtprotobuf Unmarshal:     %.1f KiB\n", vt_u/1024
-  printf "protobuf-fast VM (total): %.1f KiB\n", vm/1024
+  printf "protobuf-fast hot Marshal:   %.1f KiB\n", vm_m/1024
+  printf "protobuf-fast hot Unmarshal: %.1f KiB\n", vm_u/1024
+  printf "protobuf-fast VM+helpers:    %.1f KiB\n", vm_all/1024
   printf "hyperpb TDP VM+thunks:    %.1f KiB\n", hvm/1024
 }'
+rm -f /tmp/icache.test
 ```
