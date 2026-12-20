@@ -39,8 +39,8 @@ type MessageInfo struct {
 	initMu   sync.Mutex // protects all unexported fields
 	initDone uint32
 
-	reflectMessageInfo // for reflection implementation
-	coderMessageInfo   // for fast-path method implementations
+	coderMessageInfo   // placed right after initDone so hot VM fields share cache lines
+	reflectMessageInfo // cold reflection metadata
 }
 
 // exporter is a function that returns a reference to the ith field of v,

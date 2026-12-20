@@ -7,6 +7,7 @@ package impl
 import (
 	"fmt"
 	"math/bits"
+	"sync"
 	"unsafe"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -82,6 +83,23 @@ type unmarshalOutput struct {
 	initialized bool
 }
 
+// fastUnmarshal is a stateless package-level entry point for protoreflect.Methods.Unmarshal,
+// avoiding per-MessageInfo bound-method closure allocations and extra cache-line dereferences.
+func fastUnmarshal(in protoiface.UnmarshalInput) (protoiface.UnmarshalOutput, error) {
+	var p pointer
+	var mi *MessageInfo
+	ms, isState := in.Message.(*messageState)
+	if isState {
+		p = ms.pointer()
+		mi = ms.messageInfo()
+	} else {
+		w := in.Message.(*messageReflectWrapper)
+		p = w.pointer()
+		mi = w.messageInfo()
+	}
+	return mi.unmarshalInitialized(in, p, isState)
+}
+
 // unmarshal is protoreflect.Methods.Unmarshal.
 func (mi *MessageInfo) unmarshal(in protoiface.UnmarshalInput) (protoiface.UnmarshalOutput, error) {
 	var p pointer
@@ -92,6 +110,43 @@ func (mi *MessageInfo) unmarshal(in protoiface.UnmarshalInput) (protoiface.Unmar
 		p = in.Message.(*messageReflectWrapper).pointer()
 	}
 	mi.init()
+	return mi.unmarshalInitialized(in, p, isState)
+}
+
+const wireCloneSlabSize = 8192
+
+var wireClonePool = sync.Pool{
+	New: func() any {
+		b := make([]byte, wireCloneSlabSize)
+		return &b
+	},
+}
+
+func cloneWireForStrings(src []byte) []byte {
+	n := len(src)
+	if n > 2048 {
+		bufCopy := make([]byte, n)
+		copy(bufCopy, src)
+		return bufCopy
+	}
+	bp := wireClonePool.Get().(*[]byte)
+	buf := *bp
+	if len(buf) < n {
+		buf = make([]byte, wireCloneSlabSize)
+	}
+	out := buf[:n:n]
+	copy(out, src)
+	adv := (n + 7) &^ 7 // 8-byte align next slice for TSAN/-race shadow word isolation
+	if adv < len(buf) {
+		*bp = buf[adv:]
+	} else {
+		*bp = nil
+	}
+	wireClonePool.Put(bp)
+	return out
+}
+
+func (mi *MessageInfo) unmarshalInitialized(in protoiface.UnmarshalInput, p pointer, isState bool) (protoiface.UnmarshalOutput, error) {
 	inFlags := in.Flags
 	if inFlags&flags.UnmarshalReset != 0 {
 		inFlags &^= flags.UnmarshalReset
@@ -113,13 +168,9 @@ func (mi *MessageInfo) unmarshal(in protoiface.UnmarshalInput) (protoiface.Unmar
 		if opts.depth--; opts.depth < 0 {
 			return protoiface.UnmarshalOutput{}, errRecursionDepth
 		}
-		if len(in.Buf) > 0 && len(in.Buf) <= 4096 && mi.hasMultiStrings && !opts.AliasStringsAndBytes() {
-			// Single makeslicecopy (zero memclr) of small/medium wire buffers lets
-			// every decoded string slice directly into this private immutable copy
-			// with zero per-string copies or allocations while never aliasing in.Buf.
-			bufCopy := make([]byte, len(in.Buf))
-			copy(bufCopy, in.Buf)
-			if mi.hasChildMessages {
+		if len(in.Buf) > 0 && len(in.Buf) <= 8192 && mi.hasMultiStrings && !opts.AliasStringsAndBytes() {
+			bufCopy := cloneWireForStrings(in.Buf)
+			if mi.needsArena || len(in.Buf) >= 512 {
 				var arena decodeArena
 				arena.str.hint = len(in.Buf)
 				arena.aliasStrings = true

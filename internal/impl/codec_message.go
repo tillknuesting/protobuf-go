@@ -23,32 +23,36 @@ import (
 type coderMessageInfo struct {
 	methods protoiface.Methods
 
+	// Hot FastVM tables & flags packed onto the same cache lines as initDone & methods.
+	fastOps           []uint64 // marshal/size order (noscan, 8 B/field, sibling oneofs omitted)
+	unmarshalOps      []uint64 // strictly ascending field-number order (noscan, 8 B/field)
+	denseIdx          []uint16 // num -> 1-based index into unmarshalOps (noscan, 2 B/num)
+	fastAux           []fastAuxEntry
+	elemSize          uintptr
+	sizecacheOffset   offset
+	unknownOffset     offset
+	extensionOffset   offset
+	lazyOffset        offset
+	presenceOffset    offset
+	presenceSize      presenceSize
+	wireSizeHint      uint32
+	maxSlabBucket     int8
+	numRequiredFields uint8
+	canFastVM         bool
+	canFastBackward   bool
+	hasMultiStrings   bool
+	needsArena        bool
+	unknownPtrKind    bool
+	needsInitCheck    bool
+	isMessageSet      bool
+
+	// Cold coder & reflection fallback metadata.
+	elemType           reflect.Type
+	elemSliceType      reflect.Type
+	slabTypes          [5]atomic.Pointer[reflect.Type] // lazily cached [4]T..[64]T
 	orderedCoderFields []*coderFieldInfo
 	denseCoderFields   []*coderFieldInfo
 	coderFields        map[protowire.Number]*coderFieldInfo
-	sizecacheOffset    offset
-	unknownOffset      offset
-	unknownPtrKind     bool
-	extensionOffset    offset
-	needsInitCheck     bool
-	isMessageSet       bool
-	numRequiredFields  uint8
-
-	lazyOffset     offset
-	presenceOffset offset
-	presenceSize   presenceSize
-
-	elemType         reflect.Type
-	elemSliceType    reflect.Type
-	elemSize         uintptr
-	slabTypes        [4]atomic.Pointer[reflect.Type] // lazily cached [4]T, [8]T, [16]T, [32]T
-	maxSlabBucket    int8                            // highest bucket keeping slab <= 8 KiB (-1 if disabled)
-	fastFields       []fastField
-	denseFast        []fastField
-	canFastVM        bool
-	canFastBackward  bool
-	hasMultiStrings  bool
-	hasChildMessages bool
 }
 
 type coderFieldInfo struct {
@@ -199,15 +203,15 @@ func (mi *MessageInfo) makeCoderMethods(t reflect.Type, si structInfo) {
 	mi.needsInitCheck = needsInitCheck(mi.Desc)
 	if mi.methods.Marshal == nil && mi.methods.Size == nil {
 		mi.methods.Flags |= protoiface.SupportMarshalDeterministic
-		mi.methods.Marshal = mi.marshal
-		mi.methods.Size = mi.size
+		mi.methods.Marshal = fastMarshal
+		mi.methods.Size = fastSize
 	}
 	if mi.methods.Unmarshal == nil {
 		mi.methods.Flags |= protoiface.SupportUnmarshalDiscardUnknown
-		mi.methods.Unmarshal = mi.unmarshal
+		mi.methods.Unmarshal = fastUnmarshal
 	}
 	if mi.methods.CheckInitialized == nil {
-		mi.methods.CheckInitialized = mi.checkInitialized
+		mi.methods.CheckInitialized = fastCheckInitialized
 	}
 	if mi.methods.Merge == nil {
 		mi.methods.Merge = mi.merge
@@ -215,7 +219,7 @@ func (mi *MessageInfo) makeCoderMethods(t reflect.Type, si structInfo) {
 	if mi.methods.Equal == nil {
 		mi.methods.Equal = equal
 	}
-	mi.initFastTables()
+	mi.initFastTables(si)
 }
 
 // getUnknownBytes returns a *[]byte for the unknown fields.

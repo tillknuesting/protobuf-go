@@ -109,7 +109,27 @@ func Marshal(m Message) ([]byte, error) {
 		return nil, nil
 	}
 
-	out, err := MarshalOptions{}.marshal(nil, m.ProtoReflect())
+	mr := m.ProtoReflect()
+	if methods := protoMethods(mr); methods != nil &&
+		methods.Flags&(flags.SupportMarshalOnePass|flags.SupportNoInitCheck) == (flags.SupportMarshalOnePass|flags.SupportNoInitCheck) {
+		out, err := methods.Marshal(protoiface.MarshalInput{Message: mr})
+		if err != nil {
+			var mismatch *protoerrors.SizeMismatchError
+			if errors.As(err, &mismatch) {
+				return out.Buf, fmt.Errorf("marshaling %s: %v", string(mr.Descriptor().FullName()), err)
+			}
+			return out.Buf, err
+		}
+		if len(out.Buf) == 0 {
+			if !mr.IsValid() {
+				return nil, nil
+			}
+			return emptyBuf[:], nil
+		}
+		return out.Buf, nil
+	}
+
+	out, err := MarshalOptions{}.marshal(nil, mr)
 	if len(out.Buf) == 0 && err == nil {
 		out.Buf = emptyBytesForMessage(m)
 	}

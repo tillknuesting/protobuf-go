@@ -8,9 +8,20 @@ import (
 	"math"
 	"slices"
 	"testing"
+	"unsafe"
 
 	"google.golang.org/protobuf/encoding/protowire"
 )
+
+func TestSwissModes(t *testing.T) {
+	m1 := map[string]string{"a": "1", "b": "2"}
+	m2 := map[string]int64{"a": 1, "b": 2}
+	_, msk1, mode1 := swissStrStrGroup(unsafe.Pointer(&m1))
+	_, msk2, mode2 := swissStrI64Group(unsafe.Pointer(&m2))
+	t.Logf("swiss modes: strStr=%d(mask=%x) strI64=%d(mask=%x) canDirectMapStrPtr=%v multiTable=%v arena=(%v,%v,%v) canZeroAllocGt1024=%v",
+		mode1, msk1, mode2, msk2, canDirectMapStringPtr(), swissMultiTableOK,
+		swissArenaStrStrOK, swissArenaStrI64OK, swissArenaStrPtrOK, canZeroAllocGt1024)
+}
 
 func TestCountAndDecodePackedInt64(t *testing.T) {
 	vals := []int64{

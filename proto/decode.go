@@ -60,7 +60,24 @@ type UnmarshalOptions struct {
 //
 // See the [UnmarshalOptions] type if you need more control.
 func Unmarshal(b []byte, m Message) error {
-	_, err := UnmarshalOptions{RecursionLimit: protowire.DefaultRecursionLimit}.unmarshal(b, m.ProtoReflect())
+	mr := m.ProtoReflect()
+	if methods := protoMethods(mr); methods != nil && methods.Flags&flags.SupportUnmarshalReset != 0 {
+		out, err := methods.Unmarshal(protoiface.UnmarshalInput{
+			Message:  mr,
+			Buf:      b,
+			Flags:    flags.UnmarshalReset | protoiface.UnmarshalCheckRequired,
+			Resolver: protoregistry.GlobalTypes,
+			Depth:    protowire.DefaultRecursionLimit,
+		})
+		if err != nil {
+			return err
+		}
+		if out.Flags&protoiface.UnmarshalInitialized != 0 {
+			return nil
+		}
+		return checkInitialized(mr)
+	}
+	_, err := UnmarshalOptions{RecursionLimit: protowire.DefaultRecursionLimit}.unmarshal(b, mr)
 	return err
 }
 

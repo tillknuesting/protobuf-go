@@ -30,6 +30,39 @@ func (o marshalOptions) Options() proto.MarshalOptions {
 func (o marshalOptions) Deterministic() bool { return o.flags&piface.MarshalDeterministic != 0 }
 func (o marshalOptions) UseCachedSize() bool { return o.flags&piface.MarshalUseCachedSize != 0 }
 
+// fastSize is a stateless package-level entry point for protoreflect.Methods.Size,
+// avoiding per-MessageInfo method-value closure heap allocations and indirections.
+func fastSize(in piface.SizeInput) piface.SizeOutput {
+	var p pointer
+	var mi *MessageInfo
+	if ms, ok := in.Message.(*messageState); ok {
+		p = ms.pointer()
+		mi = ms.messageInfo()
+	} else {
+		w := in.Message.(*messageReflectWrapper)
+		p = w.pointer()
+		mi = w.messageInfo()
+	}
+	size := mi.sizePointer(p, marshalOptions{
+		flags: in.Flags,
+	})
+	return piface.SizeOutput{Size: size}
+}
+
+func fastCheckInitialized(in piface.CheckInitializedInput) (piface.CheckInitializedOutput, error) {
+	var p pointer
+	var mi *MessageInfo
+	if ms, ok := in.Message.(*messageState); ok {
+		p = ms.pointer()
+		mi = ms.messageInfo()
+	} else {
+		w := in.Message.(*messageReflectWrapper)
+		p = w.pointer()
+		mi = w.messageInfo()
+	}
+	return piface.CheckInitializedOutput{}, mi.checkInitializedPointer(p)
+}
+
 // size is protoreflect.Methods.Size.
 func (mi *MessageInfo) size(in piface.SizeInput) piface.SizeOutput {
 	var p pointer
@@ -136,6 +169,23 @@ func (mi *MessageInfo) sizePointerSlow(p pointer, opts marshalOptions) (size int
 	return size
 }
 
+// fastMarshal is a stateless package-level entry point for protoreflect.Methods.Marshal,
+// avoiding per-MessageInfo bound-method closure allocations and extra cache-line dereferences.
+// Note: callers obtain &mi.methods via ProtoMethods(), which has already run mi.init().
+func fastMarshal(in piface.MarshalInput) (out piface.MarshalOutput, err error) {
+	var p pointer
+	var mi *MessageInfo
+	if ms, ok := in.Message.(*messageState); ok {
+		p = ms.pointer()
+		mi = ms.messageInfo()
+	} else {
+		w := in.Message.(*messageReflectWrapper)
+		p = w.pointer()
+		mi = w.messageInfo()
+	}
+	return mi.marshalInitialized(in, p)
+}
+
 // marshal is protoreflect.Methods.Marshal.
 func (mi *MessageInfo) marshal(in piface.MarshalInput) (out piface.MarshalOutput, err error) {
 	var p pointer
@@ -144,10 +194,14 @@ func (mi *MessageInfo) marshal(in piface.MarshalInput) (out piface.MarshalOutput
 	} else {
 		p = in.Message.(*messageReflectWrapper).pointer()
 	}
+	mi.init()
+	return mi.marshalInitialized(in, p)
+}
+
+func (mi *MessageInfo) marshalInitialized(in piface.MarshalInput, p pointer) (out piface.MarshalOutput, err error) {
 	opts := marshalOptions{
 		flags: in.Flags,
 	}
-	mi.init()
 	if mi.canFastBackward && !p.IsNil() {
 		if len(in.Buf) == 0 && !opts.UseCachedSize() {
 			if cap(in.Buf) == 0 {

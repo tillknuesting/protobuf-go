@@ -136,15 +136,15 @@ func (mi *MessageInfo) makeOpaqueCoderMethods(t reflect.Type, si opaqueStructInf
 	mi.needsInitCheck = needsInitCheck(mi.Desc)
 	if mi.methods.Marshal == nil && mi.methods.Size == nil {
 		mi.methods.Flags |= piface.SupportMarshalDeterministic
-		mi.methods.Marshal = mi.marshal
-		mi.methods.Size = mi.size
+		mi.methods.Marshal = fastMarshal
+		mi.methods.Size = fastSize
 	}
 	if mi.methods.Unmarshal == nil {
 		mi.methods.Flags |= piface.SupportUnmarshalDiscardUnknown
-		mi.methods.Unmarshal = mi.unmarshal
+		mi.methods.Unmarshal = fastUnmarshal
 	}
 	if mi.methods.CheckInitialized == nil {
-		mi.methods.CheckInitialized = mi.checkInitialized
+		mi.methods.CheckInitialized = fastCheckInitialized
 	}
 	if mi.methods.Merge == nil {
 		mi.methods.Merge = mi.merge
@@ -152,7 +152,7 @@ func (mi *MessageInfo) makeOpaqueCoderMethods(t reflect.Type, si opaqueStructInf
 	if mi.methods.Equal == nil {
 		mi.methods.Equal = equal
 	}
-	mi.initFastTables()
+	mi.initFastTables(si.structInfo)
 	if !mi.needsInitCheck {
 		mi.methods.Flags |= flags.SupportNoInitCheck
 	}

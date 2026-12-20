@@ -231,25 +231,63 @@ func seedProto3Corpus(f *testing.F) {
 			SingularBool:     true,
 			SingularString:   "hello world 🌍 café 日本語",
 			SingularBytes:    []byte{0, 1, 2, 0xff},
+			OptionalInt32:    proto.Int32(-123),
+			OptionalInt64:    proto.Int64(-9999999),
+			OptionalUint32:   proto.Uint32(42),
+			OptionalUint64:   proto.Uint64(1 << 50),
+			OptionalSint32:   proto.Int32(-77),
+			OptionalSint64:   proto.Int64(-88888),
+			OptionalFixed32:  proto.Uint32(0x12345678),
+			OptionalFixed64:  proto.Uint64(0x1122334455667788),
+			OptionalFloat:    proto.Float32(3.25),
+			OptionalDouble:   proto.Float64(-6.5),
+			OptionalBool:     proto.Bool(false),
+			OptionalString:   proto.String(""),
+			OptionalBytes:    []byte{},
+			RepeatedInt32:    []int32{0, -1, 127, 128, math.MinInt32, math.MaxInt32},
+			RepeatedUint32:   []uint32{0, 1, 128, math.MaxUint32},
+			RepeatedSint32:   []int32{0, -1, 1, math.MinInt32, math.MaxInt32},
+			RepeatedSint64:   []int64{0, -1, 1, math.MinInt64, math.MaxInt64},
+			RepeatedBool:     []bool{true, false, true, true, false},
 			RepeatedInt64:    []int64{0, 1, -1, 127, 128, 16383, 16384, math.MaxInt64, math.MinInt64},
 			RepeatedDouble:   []float64{0, -0.0, 1.5, -2.25, math.MaxFloat64},
 			RepeatedFloat:    []float32{0, 1.25, -3.5, 4.75, 5.0},
 			RepeatedFixed64:  []uint64{1, 2, 3, 4},
 			RepeatedFixed32:  []uint32{10, 20, 30, 40, 50},
 			RepeatedString:   []string{"", "a", "alpha", "bravo-charlie-delta-echo"},
-			MapStringString:  map[string]string{"": "", "k1": "v1", "unicode": "日本語", "long": strings.Repeat("z", 140)},
-			MapInt64Int64:    map[int64]int64{0: 0, -1: math.MaxInt64, 42: -42},
-			MapStringBytes:   map[string][]byte{"empty": {}, "bin": {0xde, 0xad}},
+			RepeatedBytes:    [][]byte{{}, {1, 2, 3}, {4, 5, 6, 7, 8, 9}},
+			MapStringString: map[string]string{
+				"": "", "k1": "v1", "k2": "v2", "k3": "v3", "k4": "v4", "k5": "v5",
+				"k6": "v6", "k7": "v7", "k8": "v8", "k9": "v9", "k10": "v10",
+				"unicode": "日本語", "long": strings.Repeat("z", 140),
+			},
+			MapInt64Int64:  map[int64]int64{0: 0, -1: math.MaxInt64, 42: -42},
+			MapStringBytes: map[string][]byte{"empty": {}, "bin": {0xde, 0xad}},
+			MapStringNestedMessage: map[string]*test3pb.TestAllTypes_NestedMessage{
+				"m1": {A: 10}, "m2": {A: 20}, "m3": {},
+				"m4": {A: 40}, "m5": {A: 50}, "m6": {A: 60},
+				"m7": {A: 70}, "m8": {A: 80}, "m9": {A: 90}, "m10": {A: 100},
+			},
+			OneofField: &test3pb.TestAllTypes_OneofString{OneofString: "oneof-val"},
 			SingularNestedMessage: &test3pb.TestAllTypes_NestedMessage{
 				A: 77,
 				Corecursive: &test3pb.TestAllTypes{
-					SingularString: "nested-inner",
+					SingularString:  "nested-inner",
 					MapStringString: map[string]string{"a": "b"},
+					OneofField:      &test3pb.TestAllTypes_OneofUint32{OneofUint32: 999},
 				},
 			},
 			RepeatedNestedMessage: []*test3pb.TestAllTypes_NestedMessage{
 				{A: 1}, {A: 2}, {A: 3}, {A: 4}, {A: 5},
 			},
+		},
+		{
+			OneofField: &test3pb.TestAllTypes_OneofNestedMessage{
+				OneofNestedMessage: &test3pb.TestAllTypes_NestedMessage{A: -55},
+			},
+		},
+		{
+			OneofField: &test3pb.TestAllTypes_OneofBytes{OneofBytes: []byte{9, 8, 7}},
 		},
 	}
 	for _, s := range seeds {
@@ -261,10 +299,10 @@ func seedProto3Corpus(f *testing.F) {
 	// Add hostile/malformed seeds: truncated, invalid UTF-8, field 0, bad varints, deep nesting.
 	f.Add([]byte{})
 	f.Add([]byte{0x00, 0x00})
-	f.Add([]byte{0x72, 0x02, 0xff, 0xfe})                                     // invalid UTF-8 in SingularString (field 14)
-	f.Add([]byte{0x7a, 0x00})                                                 // empty SingularBytes (field 15)
+	f.Add([]byte{0x72, 0x02, 0xff, 0xfe})                                           // invalid UTF-8 in SingularString (field 14)
+	f.Add([]byte{0x7a, 0x00})                                                       // empty SingularBytes (field 15)
 	f.Add([]byte{0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02}) // 10-byte overflow varint
-	f.Add([]byte{0x92, 0x01, 0x03, 0x00, 0x00, 0x00})                         // nested message with invalid field 0
+	f.Add([]byte{0x92, 0x01, 0x03, 0x00, 0x00, 0x00})                               // nested message with invalid field 0
 	f.Add([]byte{0xca, 0x02, 0x08, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0xa0, 0x7f}) // packed float32 signaling NaN (0x7fa03030)
 }
 
@@ -284,14 +322,28 @@ func FuzzFastVMProto3Opaque(f *testing.F) {
 
 func FuzzFastVMProto2Open(f *testing.F) {
 	src := &testpb.TestAllTypes{
-		OptionalInt32:  proto.Int32(-7),
-		OptionalString: proto.String("proto2-str"),
-		OptionalBytes:  []byte{1, 2, 3},
-		RepeatedInt64:  []int64{1, -1, math.MaxInt64},
-		RepeatedDouble: []float64{1.1, 2.2, 3.3},
-		MapStringString: map[string]string{
-			"k": "v",
+		OptionalInt32:   proto.Int32(-7),
+		OptionalInt64:   proto.Int64(-1 << 40),
+		OptionalUint32:  proto.Uint32(0),
+		OptionalUint64:  proto.Uint64(0),
+		OptionalSint32:  proto.Int32(-999),
+		OptionalSint64:  proto.Int64(-999999),
+		OptionalFixed32: proto.Uint32(0xdeadbeef),
+		OptionalFixed64: proto.Uint64(0xcafebabe12345678),
+		OptionalFloat:   proto.Float32(0),
+		OptionalDouble:  proto.Float64(0),
+		OptionalBool:    proto.Bool(false),
+		OptionalString:  proto.String("proto2-str"),
+		OptionalBytes:   []byte{1, 2, 3},
+		RepeatedInt32:   []int32{1, -2, 3},
+		RepeatedInt64:   []int64{1, -1, math.MaxInt64},
+		RepeatedDouble:  []float64{1.1, 2.2, 3.3},
+		RepeatedBytes:   [][]byte{{}, {0xaa, 0xbb}},
+		MapStringString: map[string]string{"k": "v", "k2": "v2"},
+		MapStringNestedMessage: map[string]*testpb.TestAllTypes_NestedMessage{
+			"n1": {A: proto.Int32(1)},
 		},
+		OneofField:            &testpb.TestAllTypes_OneofUint32{OneofUint32: 77},
 		OptionalNestedMessage: &testpb.TestAllTypes_NestedMessage{A: proto.Int32(99)},
 	}
 	if b, err := proto.Marshal(src); err == nil {
@@ -472,9 +524,95 @@ func TestProductionHardeningRegressions(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("ConcurrentSlabAndArenaMutationRaceFree", func(t *testing.T) {
+		// Exercises small (<=512B), medium (513..2304B marshalSlabPool + wireClonePool),
+		// and large (>2304B wireSizeHint growth & shrink) messages concurrently while
+		// mutating returned Marshal buffers and mutating decoded arena maps/slices/bytes.
+		small := &test3pb.TestAllTypes{
+			SingularString:  "small-msg",
+			SingularBytes:   []byte{1, 2, 3},
+			MapStringString: map[string]string{"a": "1", "b": "2"},
+		}
+		medium := &test3pb.TestAllTypes{
+			SingularString:  strings.Repeat("medium-", 120), // ~840 B -> marshalSlabPool + wireClonePool
+			SingularBytes:   []byte{10, 20, 30, 40, 50},
+			RepeatedBytes:   [][]byte{{1, 2, 3}, {4, 5, 6, 7}},
+			RepeatedInt64:   []int64{1, 2, 3, 4, 5, 6},
+			RepeatedDouble:  []float64{1.5, 2.5, 3.5},
+			MapStringString: map[string]string{"k1": "v1", "k2": "v2"},
+			MapStringNestedMessage: map[string]*test3pb.TestAllTypes_NestedMessage{
+				"m1": {A: 1}, "m2": {A: 2},
+			},
+			OneofField: &test3pb.TestAllTypes_OneofString{OneofString: "oneof"},
+		}
+		large := &test3pb.TestAllTypes{
+			SingularString: strings.Repeat("large-payload-", 400), // ~5.6 KiB
+			MapStringString: map[string]string{
+				"0": "a", "1": "b", "2": "c", "3": "d", "4": "e",
+				"5": "f", "6": "g", "7": "h", "8": "i", "9": "j", "10": "k",
+			},
+		}
+		msgs := []*test3pb.TestAllTypes{small, medium, large}
+
+		var wg sync.WaitGroup
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func(gid int) {
+				defer wg.Done()
+				for i := 0; i < 60; i++ {
+					src := msgs[(gid+i)%len(msgs)]
+					wire, err := proto.Marshal(src)
+					if err != nil {
+						t.Errorf("Marshal failed: %v", err)
+						return
+					}
+					var decoded test3pb.TestAllTypes
+					if err := proto.Unmarshal(wire, &decoded); err != nil {
+						t.Errorf("Unmarshal failed: %v", err)
+						return
+					}
+					// Mutate wire buffer in-place after Unmarshal (proves zero aliasing & TSAN slab isolation).
+					for k := range wire {
+						wire[k] ^= 0x5a
+					}
+					// Mutate decoded slices, bytes, and arena-allocated maps (including growth > 8 entries).
+					if len(decoded.SingularBytes) > 0 {
+						decoded.SingularBytes[0] ^= 0xff
+						decoded.SingularBytes = append(decoded.SingularBytes, 99)
+					}
+					for idx := range decoded.RepeatedBytes {
+						if len(decoded.RepeatedBytes[idx]) > 0 {
+							decoded.RepeatedBytes[idx][0] ^= 0x33
+						}
+					}
+					if len(decoded.RepeatedInt64) > 0 {
+						decoded.RepeatedInt64[0] = 42
+						decoded.RepeatedInt64 = append(decoded.RepeatedInt64, 77)
+					}
+					if len(decoded.RepeatedDouble) > 0 {
+						decoded.RepeatedDouble[0] = -1.0
+						decoded.RepeatedDouble = append(decoded.RepeatedDouble, 9.0)
+					}
+					if decoded.MapStringString != nil {
+						for mk := 0; mk < 12; mk++ {
+							decoded.MapStringString[strings.Repeat("x", mk+1)] = "grown"
+						}
+						delete(decoded.MapStringString, "k1")
+					}
+					if decoded.MapStringNestedMessage != nil {
+						for mk := 0; mk < 10; mk++ {
+							decoded.MapStringNestedMessage[strings.Repeat("n", mk+1)] = &test3pb.TestAllTypes_NestedMessage{A: int32(mk)}
+						}
+					}
+				}
+			}(g)
+		}
+		wg.Wait()
+	})
 }
 
 type sizeDiffErr struct{ got, want int }
 
-func (e sizeDiffErr) Error() string { return "size mismatch" }
+func (e sizeDiffErr) Error() string   { return "size mismatch" }
 func errSizeDiff(got, want int) error { return sizeDiffErr{got, want} }
