@@ -224,7 +224,7 @@ func consumeMapStringString(b []byte, p pointer, wtyp protowire.Type, opts unmar
 		entryLen = uint64(b[0])
 		tagN = 1
 	} else {
-		entryLen, tagN = protowire.ConsumeVarint(b)
+		entryLen, tagN = consumeLenPrefixSlow(b)
 		if tagN < 0 {
 			return out, errDecode
 		}
@@ -247,7 +247,7 @@ func consumeMapStringString(b []byte, p pointer, wtyp protowire.Type, opts unmar
 				slen = uint64(eb[0])
 				sn = 1
 			} else {
-				slen, sn = protowire.ConsumeVarint(eb)
+				slen, sn = consumeLenPrefixSlow(eb)
 				if sn < 0 {
 					return out, errDecode
 				}
@@ -275,7 +275,7 @@ func consumeMapStringString(b []byte, p pointer, wtyp protowire.Type, opts unmar
 				slen = uint64(eb[0])
 				sn = 1
 			} else {
-				slen, sn = protowire.ConsumeVarint(eb)
+				slen, sn = consumeLenPrefixSlow(eb)
 				if sn < 0 {
 					return out, errDecode
 				}

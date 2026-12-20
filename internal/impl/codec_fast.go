@@ -993,6 +993,16 @@ func decodePackedBool(dst []bool, vb []byte) bool {
 	return len(vb) == 0
 }
 
+// consumeLenPrefixSlow decodes a multi-byte length-delimited varint prefix,
+// enforcing upstream protowire.ConsumeBytes invariants (<= 5 varint bytes and <= math.MaxInt32).
+func consumeLenPrefixSlow(b []byte) (uint64, int) {
+	v, n := protowire.ConsumeVarint(b)
+	if n < 0 || n > 5 || v > math.MaxInt32 {
+		return 0, -1
+	}
+	return v, n
+}
+
 // countConsecutiveLenDelim counts how many consecutive length-delimited fields
 // with the same 1-byte tagByte start at b (where the first tagByte was already consumed).
 func countConsecutiveLenDelim(b []byte, tagByte byte) int {
@@ -1007,7 +1017,7 @@ func countConsecutiveLenDelim(b []byte, tagByte byte) int {
 			i++
 		} else {
 			var n int
-			l, n = protowire.ConsumeVarint(b[i:])
+			l, n = consumeLenPrefixSlow(b[i:])
 			if n < 0 {
 				return count
 			}
@@ -1038,7 +1048,7 @@ func countConsecutiveLenDelim2B(b []byte, wt16 uint16) int {
 			i++
 		} else {
 			var n int
-			l, n = protowire.ConsumeVarint(b[i:])
+			l, n = consumeLenPrefixSlow(b[i:])
 			if n < 0 {
 				return count
 			}
@@ -4425,7 +4435,7 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 					slen = uint64(b[0])
 					sn = 1
 				} else {
-					slen, sn = protowire.ConsumeVarint(b)
+					slen, sn = consumeLenPrefixSlow(b)
 					if sn < 0 {
 						return out, errDecode
 					}
@@ -4485,7 +4495,7 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 					slen = uint64(b[0])
 					sn = 1
 				} else {
-					slen, sn = protowire.ConsumeVarint(b)
+					slen, sn = consumeLenPrefixSlow(b)
 					if sn < 0 {
 						return out, errDecode
 					}
@@ -4763,7 +4773,7 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 					slen = uint64(b[0])
 					sn = 1
 				} else {
-					slen, sn = protowire.ConsumeVarint(b)
+					slen, sn = consumeLenPrefixSlow(b)
 					if sn < 0 {
 						return out, errDecode
 					}
@@ -4805,7 +4815,7 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 					slen = uint64(b[0])
 					sn = 1
 				} else {
-					slen, sn = protowire.ConsumeVarint(b)
+					slen, sn = consumeLenPrefixSlow(b)
 					if sn < 0 {
 						return out, errDecode
 					}
@@ -4868,7 +4878,7 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 					slen = uint64(b[0])
 					sn = 1
 				} else {
-					slen, sn = protowire.ConsumeVarint(b)
+					slen, sn = consumeLenPrefixSlow(b)
 					if sn < 0 {
 						return out, errDecode
 					}
@@ -4907,7 +4917,7 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 					slen = uint64(b[0])
 					sn = 1
 				} else {
-					slen, sn = protowire.ConsumeVarint(b)
+					slen, sn = consumeLenPrefixSlow(b)
 					if sn < 0 {
 						return out, errDecode
 					}
@@ -4988,7 +4998,7 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 					slen = uint64(b[0])
 					sn = 1
 				} else {
-					slen, sn = protowire.ConsumeVarint(b)
+					slen, sn = consumeLenPrefixSlow(b)
 					if sn < 0 {
 						return out, errDecode
 					}
@@ -5094,7 +5104,7 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 						slen = uint64(b[0])
 						sn = 1
 					} else {
-						slen, sn = protowire.ConsumeVarint(b)
+						slen, sn = consumeLenPrefixSlow(b)
 						if sn < 0 {
 							*sp = s[:oldLen+k]
 							return out, errDecode
@@ -5175,7 +5185,7 @@ func (mi *MessageInfo) unmarshalPointerFast(b []byte, p pointer, groupTag protow
 						slen = uint64(b[0])
 						sn = 1
 					} else {
-						slen, sn = protowire.ConsumeVarint(b)
+						slen, sn = consumeLenPrefixSlow(b)
 						if sn < 0 {
 							*sp = s[:oldLen+k]
 							return out, errDecode
@@ -5651,7 +5661,7 @@ func unmarshalBytesSliceFast(b []byte, fp unsafe.Pointer, wt16 uint16, alias boo
 			slen = uint64(b[0])
 			sn = 1
 		} else {
-			slen, sn = protowire.ConsumeVarint(b)
+			slen, sn = consumeLenPrefixSlow(b)
 			if sn < 0 {
 				*sp = s[:oldLen+k]
 				return 0, errDecode
@@ -5683,7 +5693,7 @@ func unmarshalMapStrStrEntrySlow(b []byte, m map[string]string, checkUTF8, alias
 		entryLen = uint64(b[0])
 		en = 1
 	} else {
-		entryLen, en = protowire.ConsumeVarint(b)
+		entryLen, en = consumeLenPrefixSlow(b)
 		if en < 0 {
 			return 0, errDecode
 		}
@@ -5704,7 +5714,7 @@ func unmarshalMapStrStrEntrySlow(b []byte, m map[string]string, checkUTF8, alias
 				slen = uint64(eb[0])
 				sn = 1
 			} else {
-				slen, sn = protowire.ConsumeVarint(eb)
+				slen, sn = consumeLenPrefixSlow(eb)
 				if sn < 0 {
 					return 0, errDecode
 				}
@@ -5783,7 +5793,7 @@ func unmarshalMapStrI64Fast(b []byte, fp unsafe.Pointer, wt16 uint16, checkUTF8,
 			entryLen = uint64(b[0])
 			en = 1
 		} else {
-			entryLen, en = protowire.ConsumeVarint(b)
+			entryLen, en = consumeLenPrefixSlow(b)
 			if en < 0 {
 				return 0, errDecode
 			}
@@ -5805,7 +5815,7 @@ func unmarshalMapStrI64Fast(b []byte, fp unsafe.Pointer, wt16 uint16, checkUTF8,
 					slen = uint64(eb[0])
 					sn = 1
 				} else {
-					slen, sn = protowire.ConsumeVarint(eb)
+					slen, sn = consumeLenPrefixSlow(eb)
 					if sn < 0 {
 						return 0, errDecode
 					}
@@ -5909,7 +5919,7 @@ func (mi *MessageInfo) unmarshalMapStrMsgFast(b []byte, fp unsafe.Pointer, wt16 
 			entryLen = uint64(b[0])
 			en = 1
 		} else {
-			entryLen, en = protowire.ConsumeVarint(b)
+			entryLen, en = consumeLenPrefixSlow(b)
 			if en < 0 {
 				return 0, errDecode
 			}
@@ -5942,7 +5952,7 @@ func (mi *MessageInfo) unmarshalMapStrMsgFast(b []byte, fp unsafe.Pointer, wt16 
 					slen = uint64(eb[0])
 					sn = 1
 				} else {
-					slen, sn = protowire.ConsumeVarint(eb)
+					slen, sn = consumeLenPrefixSlow(eb)
 					if sn < 0 {
 						return 0, errDecode
 					}
@@ -5966,7 +5976,7 @@ func (mi *MessageInfo) unmarshalMapStrMsgFast(b []byte, fp unsafe.Pointer, wt16 
 					slen = uint64(eb[0])
 					sn = 1
 				} else {
-					slen, sn = protowire.ConsumeVarint(eb)
+					slen, sn = consumeLenPrefixSlow(eb)
 					if sn < 0 {
 						return 0, errDecode
 					}
@@ -6393,7 +6403,7 @@ func (mi *MessageInfo) validateFast(b []byte, opts unmarshalOptions) (out unmars
 				b = b[1:]
 			} else {
 				var sn int
-				slen, sn = protowire.ConsumeVarint(b)
+				slen, sn = consumeLenPrefixSlow(b)
 				if sn < 0 {
 					return out, ValidationInvalid
 				}
@@ -6413,7 +6423,7 @@ func (mi *MessageInfo) validateFast(b []byte, opts unmarshalOptions) (out unmars
 				b = b[1:]
 			} else {
 				var sn int
-				slen, sn = protowire.ConsumeVarint(b)
+				slen, sn = consumeLenPrefixSlow(b)
 				if sn < 0 {
 					return out, ValidationInvalid
 				}
@@ -6439,7 +6449,7 @@ func (mi *MessageInfo) validateFast(b []byte, opts unmarshalOptions) (out unmars
 					b = b[1:]
 				} else {
 					var en int
-					elen, en = protowire.ConsumeVarint(b)
+					elen, en = consumeLenPrefixSlow(b)
 					if en < 0 {
 						return out, ValidationInvalid
 					}
@@ -6460,7 +6470,7 @@ func (mi *MessageInfo) validateFast(b []byte, opts unmarshalOptions) (out unmars
 							eb = eb[1:]
 						} else {
 							var sn int
-							sl, sn = protowire.ConsumeVarint(eb)
+							sl, sn = consumeLenPrefixSlow(eb)
 							if sn < 0 {
 								return out, ValidationInvalid
 							}
@@ -6498,7 +6508,7 @@ func (mi *MessageInfo) validateFast(b []byte, opts unmarshalOptions) (out unmars
 				b = b[1:]
 			} else {
 				var sn int
-				slen, sn = protowire.ConsumeVarint(b)
+				slen, sn = consumeLenPrefixSlow(b)
 				if sn < 0 {
 					return out, ValidationInvalid
 				}
@@ -6528,7 +6538,7 @@ func (mi *MessageInfo) validateFast(b []byte, opts unmarshalOptions) (out unmars
 				b = b[1:]
 			} else {
 				var sn int
-				slen, sn = protowire.ConsumeVarint(b)
+				slen, sn = consumeLenPrefixSlow(b)
 				if sn < 0 {
 					return out, ValidationInvalid
 				}
@@ -6548,7 +6558,7 @@ func (mi *MessageInfo) validateFast(b []byte, opts unmarshalOptions) (out unmars
 				b = b[1:]
 			} else {
 				var sn int
-				slen, sn = protowire.ConsumeVarint(b)
+				slen, sn = consumeLenPrefixSlow(b)
 				if sn < 0 {
 					return out, ValidationInvalid
 				}
@@ -6568,7 +6578,7 @@ func (mi *MessageInfo) validateFast(b []byte, opts unmarshalOptions) (out unmars
 				b = b[1:]
 			} else {
 				var sn int
-				slen, sn = protowire.ConsumeVarint(b)
+				slen, sn = consumeLenPrefixSlow(b)
 				if sn < 0 {
 					return out, ValidationInvalid
 				}
@@ -6642,7 +6652,7 @@ func unmarshalLazyFastMessageSlice(b []byte, fp pointer, f *coderFieldInfo, opts
 			slen = uint64(b[0])
 			sn = 1
 		} else {
-			slen, sn = protowire.ConsumeVarint(b)
+			slen, sn = consumeLenPrefixSlow(b)
 			if sn < 0 {
 				return errDecode
 			}
@@ -6695,7 +6705,7 @@ func (mi *MessageInfo) unmarshalLazyAliasStringField(b []byte, fp unsafe.Pointer
 			slen = uint64(b[0])
 			sn = 1
 		} else {
-			slen, sn = protowire.ConsumeVarint(b)
+			slen, sn = consumeLenPrefixSlow(b)
 			if sn < 0 {
 				return o, errDecode, true
 			}
@@ -6723,7 +6733,7 @@ func (mi *MessageInfo) unmarshalLazyAliasStringField(b []byte, fp unsafe.Pointer
 			slen = uint64(b[0])
 			sn = 1
 		} else {
-			slen, sn = protowire.ConsumeVarint(b)
+			slen, sn = consumeLenPrefixSlow(b)
 			if sn < 0 {
 				return o, errDecode, true
 			}
@@ -6755,7 +6765,7 @@ func (mi *MessageInfo) unmarshalLazyAliasStringField(b []byte, fp unsafe.Pointer
 			elen = uint64(b[0])
 			en = 1
 		} else {
-			elen, en = protowire.ConsumeVarint(b)
+			elen, en = consumeLenPrefixSlow(b)
 			if en < 0 {
 				return o, errDecode, true
 			}
@@ -6791,7 +6801,7 @@ func (mi *MessageInfo) unmarshalLazyAliasStringField(b []byte, fp unsafe.Pointer
 					sl = uint64(eb[0])
 					sn = 1
 				} else {
-					sl, sn = protowire.ConsumeVarint(eb)
+					sl, sn = consumeLenPrefixSlow(eb)
 					if sn < 0 {
 						return o, errDecode, true
 					}

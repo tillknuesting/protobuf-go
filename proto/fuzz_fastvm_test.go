@@ -304,6 +304,8 @@ func seedProto3Corpus(f *testing.F) {
 	f.Add([]byte{0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02}) // 10-byte overflow varint
 	f.Add([]byte{0x92, 0x01, 0x03, 0x00, 0x00, 0x00})                               // nested message with invalid field 0
 	f.Add([]byte{0xca, 0x02, 0x08, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0xa0, 0x7f}) // packed float32 signaling NaN (0x7fa03030)
+	f.Add([]byte{0x72, 0x83, 0x80, 0x80, 0x80, 0x80, 0x00, 'a', 'b', 'c'})          // overlong 6-byte length prefix (must reject)
+	f.Add([]byte{0x72, 0x83, 0x80, 0x80, 0x80, 0x10, 'a', 'b', 'c'})                // 5-byte length prefix > MaxInt32 (must reject)
 }
 
 func FuzzFastVMProto3Open(f *testing.F) {
@@ -351,7 +353,9 @@ func FuzzFastVMProto2Open(f *testing.F) {
 	}
 	f.Add([]byte{})
 	f.Add([]byte{0x00})
-	f.Add([]byte{0x0b, 0x0c}) // empty group
+	f.Add([]byte{0x0b, 0x0c})                                              // empty group
+	f.Add([]byte{0x7a, 0x83, 0x80, 0x80, 0x80, 0x80, 0x00, 'a', 'b', 'c'}) // overlong 6-byte length prefix
+	f.Add([]byte{0x7a, 0x83, 0x80, 0x80, 0x80, 0x10, 'a', 'b', 'c'})       // 5-byte length prefix > MaxInt32
 	f.Fuzz(func(t *testing.T, data []byte) {
 		diffVerifyFastVsDynamic(t, func() proto.Message { return &testpb.TestAllTypes{} }, data)
 	})

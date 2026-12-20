@@ -433,7 +433,7 @@ State:
 				} else {
 					var n int
 					size, n = protowire.ConsumeVarint(b)
-					if n < 0 {
+					if n < 0 || n > 5 || size > math.MaxInt32 {
 						return out, ValidationInvalid
 					}
 					b = b[n:]

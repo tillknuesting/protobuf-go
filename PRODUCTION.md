@@ -36,7 +36,7 @@ Delete the `replace` line from `go.mod` and run `go mod tidy`. Because wire enco
 | Property | Value |
 |---|---|
 | Upstream repository | `github.com/protocolbuffers/protobuf-go` |
-| Upstream base commit | `f523cf3` (`v1.37.0-rc.1.devel`, post-`v1.36.11`) |
+| Upstream base commit | `f85d9fd5` (`v1.37.0-rc.1.devel`, synced with `protocolbuffers:master`) |
 | Minimum Go version | Go `1.26` (matches upstream `go.mod`) |
 | Production files modified | 5 new internal files (`codec_fast.go`, `codec_map_fast.go`, `swiss_map_fast.go`, `swiss_map_other.go`, `utf8_fast.go`) + minimal hooks in `internal/impl` & `proto` |
 | Public API changes | **None** (all internal flags live under `internal/flags`) |
